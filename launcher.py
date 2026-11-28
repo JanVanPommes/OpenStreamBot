@@ -110,7 +110,7 @@ ctk.set_default_color_theme("blue")
 CONFIG_FILE = "config.yaml"
 # Nutze nun den internen Webserver statt Datei-Pfad
 DASHBOARD_URL = "http://localhost:8000/interface/dashboard.html"
-VERSION = "0.6.5"
+VERSION = "0.6.6"
 
 def bind_universal_scroll(scrollable_frame):
     """Recursively binds mouse wheel scroll events to a CTkScrollableFrame,
@@ -180,7 +180,9 @@ class App(ctk.CTk):
 
         self.bot_process = None
         self.log_queue = queue.Queue()
-        self.profile_manager = ProfileManager()
+        self.profile_manager = ProfileManager(base_dir=BASE_DIR)
+        from core.sync_manager import SyncManager
+        self.sync_manager = SyncManager(base_dir=BASE_DIR, on_reload_needed=self._on_launcher_cloud_pull)
         
         self.kill_existing_bot()
         self._create_linux_desktop_entry()
@@ -286,8 +288,28 @@ class App(ctk.CTk):
         # Start with Dashboard
         self.show_dashboard_frame()
 
+        # Start Cloud Sync background watcher
+        self.sync_manager.start_background_sync_loop()
+
         # Log Updater
         self.after(100, self.update_logs)
+
+    def _on_launcher_cloud_pull(self):
+        """Refreshes UI on the main thread when SyncManager pulls changes from Cloud/NAS."""
+        def _refresh():
+            try:
+                self.load_config_to_ui()
+                self.update_account_status()
+                self.actions_frame.load_actions()
+                self.actions_frame.refresh_action_list()
+                self.actions_frame.refresh_details()
+                if hasattr(self, 'lbl_sync_status'):
+                    self.lbl_sync_status.configure(text=f"Status: {self.sync_manager.last_sync_status}", text_color="#10B981")
+                if hasattr(self.actions_frame, '_send_reload_signal'):
+                    self.actions_frame._send_reload_signal()
+            except Exception as e:
+                print(f"[Launcher] Cloud pull UI refresh warning: {e}")
+        self.after(0, _refresh)
 
     def _create_linux_desktop_entry(self):
         """Automatically create a .desktop file on Linux if it doesn't exist."""
@@ -1153,57 +1175,457 @@ StartupNotify=true
         self._hide_all_frames()
         self.profiles_frame.grid(row=0, column=1, sticky="nsew")
         self.refresh_profile_list()
+        if hasattr(self, "refresh_gdrive_sync_status"):
+            self.refresh_gdrive_sync_status()
 
     def show_elevenlabs_frame(self):
         self._hide_all_frames()
         self.elevenlabs_frame.grid(row=0, column=1, sticky="nsew")
 
     def setup_profiles_frame(self):
-        self.prof_label = ctk.CTkLabel(self.profiles_frame, text="Profile Manager", font=ctk.CTkFont(size=24, weight="bold"))
-        self.prof_label.grid(row=0, column=0, padx=20, pady=20, sticky="w")
+        self.profiles_frame.grid_columnconfigure(0, weight=1)
+        self.profiles_frame.grid_rowconfigure(2, weight=1)
+
+        self.prof_label = ctk.CTkLabel(self.profiles_frame, text="Profiles, Backups & Cloud Sync", font=ctk.CTkFont(size=24, weight="bold"))
+        self.prof_label.grid(row=0, column=0, padx=20, pady=(20, 4), sticky="w")
         
-        # Helper Text
-        ctk.CTkLabel(self.profiles_frame, text="Profiles allow you to switch between different bot configurations.", text_color="gray").grid(row=1, column=0, padx=20, sticky="w")
+        ctk.CTkLabel(
+            self.profiles_frame,
+            text="Verwalte Profile, exportiere Voll-Backups (.osbbackup) oder synchronisiere alle deine Bot-Instanzen automatisch über Google Drive / NAS.",
+            text_color="gray70"
+        ).grid(row=1, column=0, padx=20, pady=(0, 10), sticky="w")
+
+        self.prof_main_scroll = ctk.CTkScrollableFrame(self.profiles_frame, fg_color="transparent")
+        self.prof_main_scroll.grid(row=2, column=0, padx=20, pady=5, sticky="nsew")
         
-        # Content Area
-        self.prof_content = ctk.CTkFrame(self.profiles_frame, fg_color=("gray85", "#333333"), border_width=1, border_color=("gray75", "#444444"), corner_radius=10)
-        self.prof_content.grid(row=2, column=0, padx=20, pady=20, sticky="nsew")
+        # --- CARD 1: PROFILE MANAGER & FULL BACKUP ---
+        self.prof_content = ctk.CTkFrame(self.prof_main_scroll, fg_color=("gray85", "#2B2B2B"), border_width=1, border_color=("gray75", "#3F3F46"), corner_radius=10)
+        self.prof_content.pack(fill="x", padx=5, pady=(5, 15))
         
         # List
-        self.prof_listbox = ctk.CTkScrollableFrame(self.prof_content, width=300, height=300, fg_color="transparent")
+        self.prof_listbox = ctk.CTkScrollableFrame(self.prof_content, width=260, height=270, fg_color="transparent")
         self.prof_listbox.pack(side="left", fill="y", padx=10, pady=10)
         
         # Controls
         self.prof_controls = ctk.CTkFrame(self.prof_content, fg_color="transparent")
-        self.prof_controls.pack(side="left", fill="both", expand=True, padx=20, pady=20)
+        self.prof_controls.pack(side="left", fill="both", expand=True, padx=20, pady=15)
         
-        ctk.CTkLabel(self.prof_controls, text="Enter Profile Name:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(0,5))
+        ctk.CTkLabel(self.prof_controls, text="Profil-Name:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(0, 4))
         self.entry_profile = ctk.CTkEntry(self.prof_controls)
-        self.entry_profile.pack(pady=5, fill="x")
+        self.entry_profile.pack(pady=4, fill="x")
         
-        self.btn_create_prof = ctk.CTkButton(self.prof_controls, text="Save Current as New Profile", command=self.create_profile, fg_color="#3B82F6", hover_color="#2563EB")
-        self.btn_create_prof.pack(pady=10, fill="x")
-        
-        self.btn_save_prof = ctk.CTkButton(self.prof_controls, text="Overwrite Selected Profile", fg_color="#F59E0B", hover_color="#D97706", command=self.save_to_selected_profile)
-        self.btn_save_prof.pack(pady=10, fill="x")
-        
-        self.btn_load_prof = ctk.CTkButton(self.prof_controls, text="Load Selected Profile", fg_color="#10B981", hover_color="#059669", command=self.load_selected_profile)
-        self.btn_load_prof.pack(pady=10, fill="x")
-        
-        self.btn_del_prof = ctk.CTkButton(self.prof_controls, text="Delete Selected Profile", fg_color="#EF4444", hover_color="#DC2626", command=self.delete_selected_profile)
-        self.btn_del_prof.pack(pady=10, fill="x")
+        btn_row_1 = ctk.CTkFrame(self.prof_controls, fg_color="transparent")
+        btn_row_1.pack(fill="x", pady=4)
+        self.btn_create_prof = ctk.CTkButton(btn_row_1, text="💾 Als neues Profil speichern", command=self.create_profile, fg_color="#3B82F6", hover_color="#2563EB")
+        self.btn_create_prof.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_save_prof = ctk.CTkButton(btn_row_1, text="📝 Ausgewähltes überschreiben", fg_color="#F59E0B", hover_color="#D97706", command=self.save_to_selected_profile)
+        self.btn_save_prof.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        btn_row_2 = ctk.CTkFrame(self.prof_controls, fg_color="transparent")
+        btn_row_2.pack(fill="x", pady=4)
+        self.btn_load_prof = ctk.CTkButton(btn_row_2, text="📂 Profil laden", fg_color="#10B981", hover_color="#059669", command=self.load_selected_profile)
+        self.btn_load_prof.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_del_prof = ctk.CTkButton(btn_row_2, text="🗑️ Profil löschen", fg_color="#EF4444", hover_color="#DC2626", command=self.delete_selected_profile)
+        self.btn_del_prof.pack(side="left", fill="x", expand=True, padx=(4, 0))
 
         # Full Backup System Section
-        ctk.CTkLabel(self.prof_controls, text="Full Backup System (.osbbackup):", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(15, 5))
+        ctk.CTkLabel(self.prof_controls, text="Voll-Backup System (.osbbackup inkl. YouTube/Twitch/Assets/Variablen):", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(12, 4))
 
-        self.btn_export_backup = ctk.CTkButton(self.prof_controls, text="📦 Export Full Backup", fg_color="#8B5CF6", hover_color="#7C3AED", command=self.export_full_backup)
-        self.btn_export_backup.pack(pady=5, fill="x")
+        btn_row_3 = ctk.CTkFrame(self.prof_controls, fg_color="transparent")
+        btn_row_3.pack(fill="x", pady=4)
+        self.btn_export_backup = ctk.CTkButton(btn_row_3, text="📦 Voll-Backup exportieren", fg_color="#8B5CF6", hover_color="#7C3AED", command=self.export_full_backup)
+        self.btn_export_backup.pack(side="left", fill="x", expand=True, padx=(0, 4))
 
-        self.btn_import_backup = ctk.CTkButton(self.prof_controls, text="📥 Import Full Backup Archive", fg_color="#6366F1", hover_color="#4F46E5", command=self.import_full_backup)
-        self.btn_import_backup.pack(pady=5, fill="x")
+        self.btn_import_backup = ctk.CTkButton(btn_row_3, text="📥 Voll-Backup importieren", fg_color="#6366F1", hover_color="#4F46E5", command=self.import_full_backup)
+        self.btn_import_backup.pack(side="left", fill="x", expand=True, padx=(4, 0))
         
         self.selected_profile_btn = None
         self.selected_profile_name = None
+
+        # --- CARD 2: CLOUD & NAS AUTO-SYNC (GOOGLE DRIVE / NAS) ---
+        self.sync_card = ctk.CTkFrame(self.prof_main_scroll, fg_color=("gray85", "#2B2B2B"), border_width=1, border_color=("gray75", "#3F3F46"), corner_radius=10)
+        self.sync_card.pack(fill="x", padx=5, pady=(0, 15))
+
+        sync_header = ctk.CTkFrame(self.sync_card, fg_color="transparent")
+        sync_header.pack(fill="x", padx=20, pady=(15, 5))
+
+        ctk.CTkLabel(sync_header, text="☁️ Multi-Instanz Cloud & NAS Auto-Sync", font=ctk.CTkFont(size=18, weight="bold")).pack(side="left")
+
+        s_cfg = self.sync_manager.load_settings()
+        self.var_sync_enabled = ctk.BooleanVar(value=bool(s_cfg.get("enabled", False)))
+        self.sw_sync_enabled = ctk.CTkSwitch(
+            sync_header,
+            text="Auto-Sync aktiv",
+            variable=self.var_sync_enabled,
+            font=ctk.CTkFont(weight="bold"),
+            command=self.save_sync_ui_settings
+        )
+        self.sw_sync_enabled.pack(side="right")
+
+        ctk.CTkLabel(
+            self.sync_card,
+            text="Hält alle deine Bot-Instanzen (z.B. Linux-PC & Windows-Streaming-PC) vollautomatisch über Google Drive oder dein NAS synchron\n(inkl. Actions, Globale Variablen/Counter, Sounds, YouTube-/Twitch-Login & automatischer Pfad-Konvertierung).",
+            text_color="gray70",
+            font=ctk.CTkFont(size=12),
+            justify="left"
+        ).pack(anchor="w", padx=20, pady=(0, 10))
+
+        # Provider & Vault Row
+        row_prov = ctk.CTkFrame(self.sync_card, fg_color="transparent")
+        row_prov.pack(fill="x", padx=20, pady=5)
+
+        ctk.CTkLabel(row_prov, text="Cloud / NAS Anbieter:", width=170, anchor="w").pack(side="left")
+        self._prov_internal_to_disp = {
+            "gdrive_api": "Google Drive (Direkte API - OAuth2)",
+            "local_folder": "Lokaler Sync-Ordner (Google Drive Desktop / NAS-Laufwerk)",
+            "webdav": "WebDAV NAS (Synology / Nextcloud / Fritz!NAS)",
+        }
+        self._prov_disp_to_internal = {v: k for k, v in self._prov_internal_to_disp.items()}
+        init_prov = s_cfg.get("provider", "gdrive_api")
+        self.var_sync_provider = ctk.StringVar(value=self._prov_internal_to_disp.get(init_prov, self._prov_internal_to_disp["gdrive_api"]))
+        self.combo_sync_provider = ctk.CTkComboBox(
+            row_prov,
+            variable=self.var_sync_provider,
+            values=list(self._prov_internal_to_disp.values()),
+            width=360,
+            command=lambda _: self._update_sync_provider_ui()
+        )
+        self.combo_sync_provider.pack(side="left", padx=5)
+
+        ctk.CTkLabel(row_prov, text="Vault-ID:", anchor="w").pack(side="left", padx=(15, 5))
+        self.var_vault_name = ctk.StringVar(value=s_cfg.get("vault_name", "MainVault"))
+        ctk.CTkEntry(row_prov, textvariable=self.var_vault_name, width=130).pack(side="left")
+
+        # Provider-Specific Config Container
+        self.sync_prov_container = ctk.CTkFrame(self.sync_card, fg_color=("gray80", "#222222"), corner_radius=8)
+        self.sync_prov_container.pack(fill="x", padx=20, pady=8)
+
+        # 1. Google Drive API Frame
+        self.frame_prov_gdrive = ctk.CTkFrame(self.sync_prov_container, fg_color="transparent")
+        gd_top = ctk.CTkFrame(self.frame_prov_gdrive, fg_color="transparent")
+        gd_top.pack(fill="x", padx=12, pady=8)
+        ctk.CTkLabel(gd_top, text="Google Drive Status:", font=ctk.CTkFont(weight="bold")).pack(side="left")
+        self.lbl_gdrive_status = ctk.CTkLabel(gd_top, text="Prüfe...", text_color="gray70")
+        self.lbl_gdrive_status.pack(side="left", padx=10)
+        self.btn_gdrive_login = ctk.CTkButton(
+            gd_top, text="🔑 Mit Google Drive verbinden (Browser Login)", fg_color="#2563EB", hover_color="#1D4ED8",
+            command=self.connect_gdrive_sync
+        )
+        self.btn_gdrive_login.pack(side="right", padx=5)
+
+        # 2. Local Folder Frame
+        self.frame_prov_folder = ctk.CTkFrame(self.sync_prov_container, fg_color="transparent")
+        lf_row = ctk.CTkFrame(self.frame_prov_folder, fg_color="transparent")
+        lf_row.pack(fill="x", padx=12, pady=8)
+        ctk.CTkLabel(lf_row, text="Sync-Ordner Pfad:", width=140, anchor="w").pack(side="left")
+        self.var_sync_folder = ctk.StringVar(value=s_cfg.get("local_folder_path", ""))
+        ctk.CTkEntry(lf_row, textvariable=self.var_sync_folder).pack(side="left", fill="x", expand=True, padx=5)
+        ctk.CTkButton(lf_row, text="📁 Durchsuchen...", width=120, command=self.browse_sync_folder).pack(side="right")
+
+        # 3. WebDAV Frame
+        self.frame_prov_webdav = ctk.CTkFrame(self.sync_prov_container, fg_color="transparent")
+        wd_r1 = ctk.CTkFrame(self.frame_prov_webdav, fg_color="transparent")
+        wd_r1.pack(fill="x", padx=12, pady=(8, 4))
+        ctk.CTkLabel(wd_r1, text="WebDAV Server URL:", width=140, anchor="w").pack(side="left")
+        self.var_webdav_url = ctk.StringVar(value=s_cfg.get("webdav_url", ""))
+        ctk.CTkEntry(wd_r1, textvariable=self.var_webdav_url, placeholder_text="https://nas.local:5006/OpenStreamBot").pack(side="left", fill="x", expand=True, padx=5)
+
+        wd_r2 = ctk.CTkFrame(self.frame_prov_webdav, fg_color="transparent")
+        wd_r2.pack(fill="x", padx=12, pady=(4, 8))
+        ctk.CTkLabel(wd_r2, text="Benutzername:", width=140, anchor="w").pack(side="left")
+        self.var_webdav_user = ctk.StringVar(value=s_cfg.get("webdav_username", ""))
+        ctk.CTkEntry(wd_r2, textvariable=self.var_webdav_user, width=160).pack(side="left", padx=5)
+        ctk.CTkLabel(wd_r2, text="Passwort:", anchor="w").pack(side="left", padx=(15, 5))
+        self.var_webdav_pass = ctk.StringVar(value=s_cfg.get("webdav_password", ""))
+        ctk.CTkEntry(wd_r2, textvariable=self.var_webdav_pass, show="*", width=160).pack(side="left", padx=5)
+
+        # Options Row (Auto-Push, Auto-Pull, Tokens, Media, Encryption)
+        opts_frame = ctk.CTkFrame(self.sync_card, fg_color="transparent")
+        opts_frame.pack(fill="x", padx=20, pady=5)
+
+        self.var_sync_autopush = ctk.BooleanVar(value=bool(s_cfg.get("auto_push", True)))
+        ctk.CTkCheckBox(opts_frame, text="Auto-Push bei Änderungen", variable=self.var_sync_autopush).pack(side="left", padx=(0, 15))
+
+        self.var_sync_autopull = ctk.BooleanVar(value=bool(s_cfg.get("auto_pull", True)))
+        ctk.CTkCheckBox(opts_frame, text="Auto-Pull im Hintergrund", variable=self.var_sync_autopull).pack(side="left", padx=(0, 15))
+
+        self.var_sync_tokens = ctk.BooleanVar(value=bool(s_cfg.get("sync_auth_tokens", True)))
+        ctk.CTkCheckBox(opts_frame, text="YouTube/Twitch Login mitsynchronisieren", variable=self.var_sync_tokens).pack(side="left", padx=(0, 15))
+
+        self.var_sync_media = ctk.BooleanVar(value=bool(s_cfg.get("sync_media_assets", True)))
+        ctk.CTkCheckBox(opts_frame, text="Sounds & Medien mitsynchronisieren", variable=self.var_sync_media).pack(side="left")
+
+        # Passphrase & Audio Mapping Row
+        sec_frame = ctk.CTkFrame(self.sync_card, fg_color="transparent")
+        sec_frame.pack(fill="x", padx=20, pady=6)
+
+        ctk.CTkLabel(sec_frame, text="Sync-Passwort (Optional für Token-Verschlüsselung):", anchor="w").pack(side="left")
+        self.var_sync_passphrase = ctk.StringVar(value=s_cfg.get("vault_passphrase", ""))
+        ctk.CTkEntry(sec_frame, textvariable=self.var_sync_passphrase, show="*", width=180, placeholder_text="Leer = unverschlüsselt").pack(side="left", padx=8)
+
+        ctk.CTkButton(
+            sec_frame, text="🔊 Audio-Geräte Mapping (Linux ↔ Windows)", fg_color="#0EA5E9", hover_color="#0284C7",
+            command=self.open_audio_device_mapping_dialog
+        ).pack(side="right", padx=4)
+
+        # Action Buttons Bar
+        act_bar = ctk.CTkFrame(self.sync_card, fg_color="transparent")
+        act_bar.pack(fill="x", padx=20, pady=(8, 4))
+
+        ctk.CTkButton(
+            act_bar, text="💾 Sync-Einstellungen speichern", fg_color="#10B981", hover_color="#059669",
+            command=self.save_sync_ui_settings
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            act_bar, text="☁️⬆ Jetzt in Cloud pushen", fg_color="#3B82F6", hover_color="#2563EB",
+            command=self.manual_cloud_push
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            act_bar, text="☁️⬇ Jetzt aus Cloud laden (Pull)", fg_color="#8B5CF6", hover_color="#7C3AED",
+            command=self.manual_cloud_pull
+        ).pack(side="left", padx=4)
+
+        # Dedicated Status Row with wraplength so long messages never stretch the window
+        status_bar = ctk.CTkFrame(self.sync_card, fg_color=("gray80", "#1E1E1E"), corner_radius=6)
+        status_bar.pack(fill="x", padx=20, pady=(4, 15))
+
+        rev_num = s_cfg.get("last_synced_revision", 0)
+        self.lbl_sync_status = ctk.CTkLabel(
+            status_bar,
+            text=f"Status: Bereit (Lokale Rev #{rev_num})",
+            text_color="gray70",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            wraplength=760,
+            justify="left",
+            anchor="w"
+        )
+        self.lbl_sync_status.pack(side="left", fill="x", expand=True, padx=10, pady=6)
+
+        self._update_sync_provider_ui()
+        bind_universal_scroll(self.prof_main_scroll)
+
+    def _update_sync_provider_ui(self):
+        prov = self._prov_disp_to_internal.get(self.var_sync_provider.get(), "gdrive_api")
+        self.frame_prov_gdrive.pack_forget()
+        self.frame_prov_folder.pack_forget()
+        self.frame_prov_webdav.pack_forget()
+        if prov == "gdrive_api":
+            self.frame_prov_gdrive.pack(fill="x")
+            self.refresh_gdrive_sync_status()
+        elif prov == "local_folder":
+            self.frame_prov_folder.pack(fill="x")
+        elif prov == "webdav":
+            self.frame_prov_webdav.pack(fill="x")
+
+    def refresh_gdrive_sync_status(self):
+        if not hasattr(self, "lbl_gdrive_status"):
+            return
+        token_p = os.path.join(BASE_DIR, "token_gdrive_sync.json")
+        if os.path.isfile(token_p):
+            self.lbl_gdrive_status.configure(text="✅ Verbunden (token_gdrive_sync.json aktiv)", text_color="#10B981")
+            self.btn_gdrive_login.configure(text="🔄 Google Drive neu verbinden")
+        else:
+            self.lbl_gdrive_status.configure(text="❌ Nicht verbunden (nutzt client_secret.json)", text_color="#F59E0B")
+            self.btn_gdrive_login.configure(text="🔑 Mit Google Drive verbinden")
+
+    def connect_gdrive_sync(self):
+        self.save_sync_ui_settings(silent=True)
+        def _run():
+            try:
+                from core.sync_manager import perform_gdrive_oauth_flow
+                cs_file = self.sync_manager.settings.get("gdrive_client_secret_file", "client_secret.json")
+                perform_gdrive_oauth_flow(client_secret_file=cs_file, base_dir=BASE_DIR)
+                self.after(0, self.refresh_gdrive_sync_status)
+                self.after(0, lambda: messagebox.showinfo("Google Drive Sync", "Erfolgreich mit Google Drive verbunden!\nDu kannst jetzt 'Jetzt in Cloud pushen' oder Auto-Sync nutzen."))
+            except Exception as e:
+                self.after(0, lambda err=e: messagebox.showerror("Google Drive Login Fehler", str(err)))
+        threading.Thread(target=_run, daemon=True).start()
+
+    def browse_sync_folder(self):
+        folder = filedialog.askdirectory(title="Cloud / NAS Sync-Ordner auswählen")
+        if folder:
+            self.var_sync_folder.set(folder)
+
+    def save_sync_ui_settings(self, silent=False):
+        prov = self._prov_disp_to_internal.get(self.var_sync_provider.get(), "gdrive_api")
+        new_cfg = {
+            "enabled": bool(self.var_sync_enabled.get()),
+            "provider": prov,
+            "vault_name": self.var_vault_name.get().strip() or "MainVault",
+            "auto_push": bool(self.var_sync_autopush.get()),
+            "auto_pull": bool(self.var_sync_autopull.get()),
+            "sync_auth_tokens": bool(self.var_sync_tokens.get()),
+            "sync_media_assets": bool(self.var_sync_media.get()),
+            "vault_passphrase": self.var_sync_passphrase.get(),
+            "local_folder_path": self.var_sync_folder.get().strip(),
+            "webdav_url": self.var_webdav_url.get().strip(),
+            "webdav_username": self.var_webdav_user.get().strip(),
+            "webdav_password": self.var_webdav_pass.get(),
+        }
+        self.sync_manager.save_settings(new_cfg)
+        if not silent:
+            self.lbl_sync_status.configure(text="Status: Sync-Einstellungen gespeichert.", text_color="#10B981")
+
+    def _prompt_enable_gdrive_api_if_needed(self):
+        api_url = getattr(self.sync_manager, "last_api_enable_url", None)
+        if not api_url:
+            return
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("🔑 Google Drive API einmalig aktivieren")
+        dlg.geometry("560x260")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg, text="☁️ Google Drive API im Projekt aktivieren",
+            font=ctk.CTkFont(size=18, weight="bold")
+        ).pack(pady=(18, 8))
+
+        ctk.CTkLabel(
+            dlg,
+            text="Dein Google-Login war erfolgreich! Allerdings ist in deinem Google Cloud Projekt\n"
+                 "(das du damals für YouTube angelegt hast) aktuell nur die YouTube-API aktiviert,\n"
+                 "aber noch nicht die 'Google Drive API'.\n\n"
+                 "Klicke auf den Button unten und drücke auf der Google-Seite einmal auf 'AKTIVIEREN':",
+            text_color="gray75",
+            font=ctk.CTkFont(size=12),
+            justify="center"
+        ).pack(padx=20, pady=5)
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=25, pady=(15, 10))
+
+        def _open_and_close():
+            webbrowser.open(api_url)
+            dlg.destroy()
+
+        ctk.CTkButton(
+            btn_row,
+            text="🌐 Google Drive API jetzt im Browser aktivieren (1-Klick)",
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            height=38,
+            font=ctk.CTkFont(weight="bold"),
+            command=_open_and_close
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        ctk.CTkButton(
+            btn_row, text="Schließen", width=90, height=38, fg_color="#6B7280", hover_color="#4B5563",
+            command=dlg.destroy
+        ).pack(side="right")
+
+    def manual_cloud_push(self):
+        self.save_sync_ui_settings(silent=True)
+        self.lbl_sync_status.configure(text="Status: ☁️⬆ Pushe Daten in die Cloud...", text_color="#F59E0B")
+        def _progress(txt):
+            self.after(0, lambda t=txt: self.lbl_sync_status.configure(text=f"Status: {t}", text_color="#F59E0B"))
+        def _run():
+            ok, msg = self.sync_manager.push_sync(progress_callback=_progress)
+            def _done():
+                self.lbl_sync_status.configure(
+                    text=f"Status: {msg}",
+                    text_color="#10B981" if ok else "#EF4444"
+                )
+                if not ok:
+                    self._prompt_enable_gdrive_api_if_needed()
+            self.after(0, _done)
+        threading.Thread(target=_run, daemon=True).start()
+
+    def manual_cloud_pull(self):
+        self.save_sync_ui_settings(silent=True)
+        self.lbl_sync_status.configure(text="Status: ☁️⬇ Lade Daten aus der Cloud...", text_color="#F59E0B")
+        def _progress(txt):
+            self.after(0, lambda t=txt: self.lbl_sync_status.configure(text=f"Status: {t}", text_color="#F59E0B"))
+        def _run():
+            ok, msg = self.sync_manager.pull_sync(progress_callback=_progress)
+            def _done():
+                self.lbl_sync_status.configure(text=f"Status: {msg}", text_color="#10B981" if ok else "#EF4444")
+                if ok:
+                    self._on_launcher_cloud_pull()
+                else:
+                    self._prompt_enable_gdrive_api_if_needed()
+            self.after(0, _done)
+        threading.Thread(target=_run, daemon=True).start()
+
+
+    def open_audio_device_mapping_dialog(self):
+        """Modal dialog to map synced remote audio device names (e.g. Linux) to local audio devices (e.g. Windows)."""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("🔊 Cross-OS Audio-Geräte Mapping (Linux ↔ Windows)")
+        dlg.geometry("680x440")
+        dlg.transient(self)
+
+        ctk.CTkLabel(dlg, text="🔊 Lokale Audio-Geräte Zuordnung", font=ctk.CTkFont(size=18, weight="bold")).pack(pady=(12, 4))
+        ctk.CTkLabel(
+            dlg,
+            text="Ordne Audio-Gerätenamen aus deinen Actions (z.B. von deinem anderen PC) den passenden\nlokalen Audio-Ausgabegeräten auf diesem Computer zu.",
+            text_color="gray70",
+            font=ctk.CTkFont(size=11)
+        ).pack(pady=(0, 10))
+
+        # Discover local audio devices
+        local_devices = ["(Nicht ändern / Original nutzen)", "Default"]
+        try:
+            import pygame
+            import pygame._sdl2.audio as sdl_audio
+            if not pygame.get_init():
+                pygame.init()
+            local_devices.extend(sdl_audio.get_audio_device_names(False))
+        except Exception:
+            pass
+
+        # Discover all device names referenced in actions.yaml
+        used_devices = set()
+        try:
+            act_file = os.path.join(BASE_DIR, "actions.yaml")
+            if os.path.isfile(act_file):
+                with open(act_file, "r", encoding="utf-8") as f:
+                    adata = yaml.safe_load(f) or {}
+                for act in adata.get("actions", []):
+                    for sa in act.get("sub_actions", []):
+                        if sa.get("device"):
+                            used_devices.add(sa["device"])
+                        if sa.get("type") == "random_action_group":
+                            for t in sa.get("targets", []):
+                                n_sa = t.get("action", {})
+                                if n_sa.get("device"):
+                                    used_devices.add(n_sa["device"])
+        except Exception:
+            pass
+
+        current_map = self.sync_manager.settings.get("device_mapping", {}) or {}
+        for k in current_map.keys():
+            used_devices.add(k)
+
+        scroll = ctk.CTkScrollableFrame(dlg, width=630, height=260)
+        scroll.pack(fill="both", expand=True, padx=15, pady=5)
+
+        row_vars = {}
+        if not used_devices:
+            ctk.CTkLabel(scroll, text="Keine spezifischen Audio-Geräte in actions.yaml gefunden.", text_color="gray60").pack(pady=30)
+        else:
+            for dev_name in sorted(used_devices):
+                row = ctk.CTkFrame(scroll, fg_color=("gray90", "#2B2B2B"), corner_radius=6)
+                row.pack(fill="x", pady=4, padx=4)
+                ctk.CTkLabel(row, text=f"Action-Gerät:  {dev_name}", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=10, pady=8)
+                mapped_val = current_map.get(dev_name, "(Nicht ändern / Original nutzen)")
+                var = ctk.StringVar(value=mapped_val if mapped_val else "(Nicht ändern / Original nutzen)")
+                ctk.CTkComboBox(row, variable=var, values=local_devices, width=260).pack(side="right", padx=10, pady=8)
+                row_vars[dev_name] = var
+
+        def _save_map():
+            new_map = {}
+            for d_name, v in row_vars.items():
+                chosen = v.get()
+                if chosen and chosen != "(Nicht ändern / Original nutzen)":
+                    new_map[d_name] = chosen
+            self.sync_manager.save_settings({"device_mapping": new_map})
+            dlg.destroy()
+
+        ctk.CTkButton(dlg, text="💾 Zuordnung lokal speichern", fg_color="#10B981", hover_color="#059669", command=_save_map).pack(pady=10)
 
     def refresh_profile_list(self):
         for w in self.prof_listbox.winfo_children(): w.destroy()
@@ -1219,18 +1641,17 @@ StartupNotify=true
         self.selected_profile_name = name
         self.entry_profile.delete(0, "end")
         self.entry_profile.insert(0, name)
-        # Visual feedback could be added here (highlight button)
 
     def create_profile(self):
         name = self.entry_profile.get()
         if not name:
             messagebox.showerror("Error", "Please enter a profile name!")
             return
-        if not name.isalnum(): # Simple check
+        if not name.isalnum():
              if not messagebox.askyesno("Warning", "Profile name contains special characters. Continue?"): return
              
         self.profile_manager.save_profile(name)
-        messagebox.showinfo("Success", f"Profile '{name}' saved.")
+        messagebox.showinfo("Success", f"Profile '{name}' saved (including YouTube/Twitch auth, Shorts cache & Global Variables).")
         self.refresh_profile_list()
 
     def export_full_backup(self):
@@ -1247,9 +1668,9 @@ StartupNotify=true
         
         try:
             from core.backup_manager import BackupManager
-            bm = BackupManager()
+            bm = BackupManager(base_dir=BASE_DIR)
             out_file = bm.export_backup(profile_name=prof_name, export_filepath=filepath)
-            messagebox.showinfo("Export Successful", f"Full backup successfully exported to:\n{out_file}")
+            messagebox.showinfo("Export Successful", f"Voll-Backup (inkl. YouTube/Twitch Daten, Shorts-Cache, Globale Variablen & Medien) erfolgreich exportiert nach:\n{out_file}")
         except Exception as e:
             messagebox.showerror("Export Failed", f"Failed to export backup: {e}")
 
@@ -1264,10 +1685,20 @@ StartupNotify=true
             
         try:
             from core.backup_manager import BackupManager
-            bm = BackupManager()
-            imported_name = bm.import_backup(filepath)
+            bm = BackupManager(base_dir=BASE_DIR)
+            imported_name = bm.import_backup(filepath, activate_profile=True)
             self.refresh_profile_list()
-            messagebox.showinfo("Import Successful", f"Full backup imported successfully as profile '{imported_name}'!\n\nAll media assets have been restored into the local 'assets/' folder, and file paths in the profile have been automatically converted for your system.\n\nSelect '{imported_name}' in the profile list and click 'Load Selected Profile' to activate it.")
+            self.load_config_to_ui()
+            self.update_account_status()
+            self.actions_frame.load_actions()
+            self.actions_frame.refresh_action_list()
+            self.actions_frame.refresh_details()
+            messagebox.showinfo(
+                "Import Successful",
+                f"Voll-Backup erfolgreich als Profil '{imported_name}' importiert und direkt aktiviert!\n\n"
+                "• Alle Bot-, YouTube- & Twitch-Logindaten sowie der Shorts-Cache wurden wiederhergestellt.\n"
+                "• Alle Medien-Assets wurden in 'assets/' entpackt und die Dateipfade automatisch für dein System angepasst."
+            )
         except Exception as e:
             messagebox.showerror("Import Failed", f"Failed to import backup: {e}")
 
@@ -1286,13 +1717,12 @@ StartupNotify=true
             
         try:
             self.profile_manager.load_profile(self.selected_profile_name)
-            messagebox.showinfo("Success", f"Profile '{self.selected_profile_name}' loaded.\nYou can now start the bot.")
-            # Update UI config view if needed
             self.load_config_to_ui()
-            # Also Action Editor might need refresh if it was open, but it reloads from file on init. 
-            # We can force refresh it:
+            self.update_account_status()
             self.actions_frame.load_actions() 
-            self.actions_frame.refresh_action_list() # This method exists in my head, let's hope it's in gui_actions.py. Yes it is.
+            self.actions_frame.refresh_action_list()
+            self.actions_frame.refresh_details()
+            messagebox.showinfo("Success", f"Profile '{self.selected_profile_name}' loaded.\nYou can now start the bot.")
         except Exception as e:
             messagebox.showerror("Error", str(e))
 
@@ -1403,6 +1833,8 @@ StartupNotify=true
         try:
             with open(CONFIG_FILE, "w") as f:
                 yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
+            if hasattr(self, "sync_manager") and self.sync_manager:
+                self.sync_manager.schedule_auto_push()
             messagebox.showinfo("Erfolg", "Konfiguration erfolgreich gespeichert!")
         except Exception as e:
             messagebox.showerror("Fehler", f"Fehler beim Speichern der Konfiguration:\n{e}")
@@ -1705,105 +2137,352 @@ StartupNotify=true
         self.destroy()
 
     def setup_elevenlabs_frame(self):
-        self.el_label = ctk.CTkLabel(self.elevenlabs_frame, text="Elevenlabs Configuration", font=ctk.CTkFont(size=24, weight="bold"))
-        self.el_label.grid(row=0, column=0, padx=20, pady=20, sticky="w")
-        
+        from platforms.elevenlabs_tts import load_saved_voices_config, ELEVENLABS_MODELS
+        self.el_label = ctk.CTkLabel(self.elevenlabs_frame, text="ElevenLabs TTS & Stimmen-Verwaltung", font=ctk.CTkFont(size=24, weight="bold"))
+        self.el_label.grid(row=0, column=0, padx=20, pady=(20, 10), sticky="w")
+
+        self.elevenlabs_frame.grid_columnconfigure(0, weight=1)
+        self.elevenlabs_frame.grid_rowconfigure(2, weight=1)
+
         # Config section
         self.el_config = ctk.CTkFrame(self.elevenlabs_frame, fg_color=("gray85", "#333333"), border_width=1, border_color=("gray75", "#444444"), corner_radius=10)
-        self.el_config.grid(row=1, column=0, padx=20, pady=10, sticky="ew")
+        self.el_config.grid(row=1, column=0, padx=20, pady=8, sticky="ew")
 
-        # Config Read/Set Initial Check state
         is_enabled = False
         api_key_val = ""
         max_chars_val = "200"
 
         try:
-            with open(CONFIG_FILE, "r") as f:
-                 cfg = yaml.safe_load(f)
-                 el = cfg.get('elevenlabs', {})
-                 is_enabled = el.get('enabled', False)
-                 api_key_val = el.get('api_key', '')
-                 max_chars_val = str(el.get('max_chars', '200'))
-        except:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+                el = cfg.get('elevenlabs', {})
+                is_enabled = el.get('enabled', False)
+                api_key_val = el.get('api_key', '')
+                max_chars_val = str(el.get('max_chars', '200'))
+        except Exception:
             pass
 
-        self.chkbx_elevenlabs_enabled = ctk.CTkCheckBox(self.el_config, text="Enable Elevenlabs Integration")
-        self.chkbx_elevenlabs_enabled.grid(row=0, column=0, columnspan=2, padx=15, pady=15, sticky="w")
+        self.chkbx_elevenlabs_enabled = ctk.CTkCheckBox(self.el_config, text="ElevenLabs TTS Integration aktivieren")
+        self.chkbx_elevenlabs_enabled.grid(row=0, column=0, columnspan=2, padx=15, pady=(12, 8), sticky="w")
         if is_enabled:
             self.chkbx_elevenlabs_enabled.select()
 
         ctk.CTkLabel(self.el_config, text="API Key:").grid(row=1, column=0, padx=15, pady=5, sticky="w")
-        self.ent_el_apikey = ctk.CTkEntry(self.el_config, width=300, show="*")
+        self.ent_el_apikey = ctk.CTkEntry(self.el_config, width=320, show="*")
         self.ent_el_apikey.insert(0, api_key_val)
         self.ent_el_apikey.grid(row=1, column=1, padx=15, pady=5, sticky="w")
 
-        ctk.CTkLabel(self.el_config, text="Max Characters limit per action:").grid(row=2, column=0, padx=15, pady=5, sticky="w")
+        ctk.CTkLabel(self.el_config, text="Max. Zeichen pro TTS-Nachricht:").grid(row=2, column=0, padx=15, pady=5, sticky="w")
         self.ent_el_limit = ctk.CTkEntry(self.el_config, width=100)
         self.ent_el_limit.insert(0, max_chars_val)
         self.ent_el_limit.grid(row=2, column=1, padx=15, pady=5, sticky="w")
 
-        self.btn_el_save = ctk.CTkButton(self.el_config, text="Save Config", command=self.save_elevenlabs_config, fg_color="#10B981", hover_color="#059669")
-        self.btn_el_save.grid(row=3, column=0, columnspan=2, padx=15, pady=15, sticky="w")
+        self.btn_el_save = ctk.CTkButton(self.el_config, text="💾 Einstellungen & Stimmen speichern", command=self.save_elevenlabs_config, fg_color="#10B981", hover_color="#059669", font=ctk.CTkFont(weight="bold"))
+        self.btn_el_save.grid(row=3, column=0, columnspan=2, padx=15, pady=(10, 12), sticky="w")
 
-        # Voice fetching section
+        # Voice management section
         self.el_voices_frame = ctk.CTkFrame(self.elevenlabs_frame, fg_color=("gray85", "#333333"), border_width=1, border_color=("gray75", "#444444"), corner_radius=10)
-        self.el_voices_frame.grid(row=2, column=0, padx=20, pady=10, sticky="nsew")
-        
-        self.btn_el_fetch_voices = ctk.CTkButton(self.el_voices_frame, text="Fetch Voice List", command=self.fetch_elevenlabs_voices, fg_color="#3B82F6", hover_color="#2563EB")
-        self.btn_el_fetch_voices.grid(row=0, column=0, padx=15, pady=15, sticky="w")
-        
-        self.el_voices_textbox = ctk.CTkTextbox(self.el_voices_frame, width=600, height=300, fg_color=("gray90", "gray10"), corner_radius=5)
-        self.el_voices_textbox.grid(row=1, column=0, padx=15, pady=(0,15), sticky="nsew")
+        self.el_voices_frame.grid(row=2, column=0, padx=20, pady=8, sticky="nsew")
+        self.el_voices_frame.grid_columnconfigure(0, weight=1)
+        self.el_voices_frame.grid_rowconfigure(3, weight=1)
+
+        # Header & Fetch bar
+        top_bar = ctk.CTkFrame(self.el_voices_frame, fg_color="transparent")
+        top_bar.grid(row=0, column=0, padx=15, pady=(12, 6), sticky="ew")
+
+        ctk.CTkLabel(top_bar, text="🎙️ Meine Stimmen & ElevenLabs Versionen (V2 / V2.5 / V3 / V4)", font=ctk.CTkFont(size=15, weight="bold")).pack(side="left")
+
+        saved_vcfg = load_saved_voices_config()
+        self._el_voices_data = saved_vcfg.get("voices", {}) if isinstance(saved_vcfg.get("voices"), dict) else {}
+        self._el_models_list = saved_vcfg.get("models", ELEVENLABS_MODELS) or ELEVENLABS_MODELS
+
+        self.var_el_include_premade = ctk.BooleanVar(value=bool(saved_vcfg.get("include_premade", False)))
+        self.chk_el_premade = ctk.CTkCheckBox(
+            top_bar,
+            text="Standard-Stimmen (Premade) auch anzeigen",
+            variable=self.var_el_include_premade,
+            font=ctk.CTkFont(size=11)
+        )
+        self.chk_el_premade.pack(side="right", padx=10)
+
+        self.btn_el_fetch_voices = ctk.CTkButton(
+            top_bar,
+            text="🔄 Meine Stimmen aus Account laden",
+            command=self.fetch_elevenlabs_voices,
+            fg_color="#3B82F6",
+            hover_color="#2563EB",
+            font=ctk.CTkFont(weight="bold")
+        )
+        self.btn_el_fetch_voices.pack(side="right", padx=5)
+
+        # Quick Dropdown Selector Card (Select voice from dropdown -> toggle active & choose V2/V2.5/V3/V4)
+        quick_bar = ctk.CTkFrame(self.el_voices_frame, fg_color=("gray90", "#262626"), corner_radius=8)
+        quick_bar.grid(row=1, column=0, padx=15, pady=6, sticky="ew")
+
+        ctk.CTkLabel(quick_bar, text="Stimme wählen:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(12, 6), pady=10)
+        self.var_el_selected_voice = ctk.StringVar(value="(Erst Stimmen laden)")
+        self.combo_el_voice = ctk.CTkComboBox(
+            quick_bar,
+            variable=self.var_el_selected_voice,
+            width=230,
+            values=["(Erst Stimmen laden)"],
+            command=self._on_el_dropdown_voice_selected
+        )
+        self.combo_el_voice.pack(side="left", padx=4, pady=10)
+
+        ctk.CTkLabel(quick_bar, text="Version / Modell:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(12, 6), pady=10)
+        self.var_el_selected_model = ctk.StringVar(value="Eleven Multilingual v2 (Standard)")
+        self.combo_el_model = ctk.CTkComboBox(
+            quick_bar,
+            variable=self.var_el_selected_model,
+            width=230,
+            values=[m["name"] for m in self._el_models_list],
+            command=self._on_el_dropdown_model_changed
+        )
+        self.combo_el_model.pack(side="left", padx=4, pady=10)
+
+        self.var_el_selected_active = ctk.BooleanVar(value=True)
+        self.sw_el_active = ctk.CTkSwitch(
+            quick_bar,
+            text="Im Action-Editor aktiv",
+            variable=self.var_el_selected_active,
+            command=self._on_el_dropdown_active_toggled,
+            font=ctk.CTkFont(weight="bold")
+        )
+        self.sw_el_active.pack(side="left", padx=12, pady=10)
+
+        self.lbl_el_status = ctk.CTkLabel(
+            self.el_voices_frame,
+            text="💡 Aktiviere hier deine gewünschten Stimmen und wähle ihre ElevenLabs-Version. Aktivierte Stimmen stehen sofort im Action-Editor als Dropdown bereit.",
+            text_color="gray70",
+            font=ctk.CTkFont(size=11)
+        )
+        self.lbl_el_status.grid(row=2, column=0, padx=15, pady=(0, 4), sticky="w")
+
+        # Scrollable list of all loaded voices with direct toggle & model dropdown
+        self.el_voices_scroll = ctk.CTkScrollableFrame(self.el_voices_frame, fg_color=("gray90", "gray14"), corner_radius=8)
+        self.el_voices_scroll.grid(row=3, column=0, padx=15, pady=(2, 12), sticky="nsew")
+        bind_universal_scroll(self.el_voices_scroll)
+
+        self._refresh_el_voices_ui()
+        # Automatically fetch voices in background if API key is already configured
+        if api_key_val and not self._el_voices_data:
+            self.after(600, self.fetch_elevenlabs_voices)
+
+    def _model_id_to_display(self, model_id: str) -> str:
+        for m in self._el_models_list:
+            if m.get("model_id") == model_id:
+                return m.get("name", model_id)
+        return model_id or "Eleven Multilingual v2 (Standard)"
+
+    def _model_display_to_id(self, display_name: str) -> str:
+        for m in self._el_models_list:
+            if m.get("name") == display_name:
+                return m.get("model_id", "eleven_multilingual_v2")
+        return "eleven_multilingual_v2"
+
+    def _persist_el_voices_now(self):
+        from platforms.elevenlabs_tts import save_voices_config
+        save_voices_config({
+            "voices": self._el_voices_data,
+            "models": self._el_models_list,
+            "include_premade": bool(self.var_el_include_premade.get())
+        })
+        if hasattr(self, "sync_manager") and self.sync_manager:
+            self.sync_manager.schedule_auto_push()
+
+    def _on_el_dropdown_voice_selected(self, choice):
+        vid = getattr(self, "_el_disp_to_vid", {}).get(choice)
+        if not vid or vid not in self._el_voices_data:
+            return
+        vinfo = self._el_voices_data[vid]
+        self.var_el_selected_active.set(bool(vinfo.get("enabled", True)))
+        self.var_el_selected_model.set(self._model_id_to_display(vinfo.get("model_id", "eleven_multilingual_v2")))
+
+    def _on_el_dropdown_model_changed(self, model_disp):
+        choice = self.var_el_selected_voice.get()
+        vid = getattr(self, "_el_disp_to_vid", {}).get(choice)
+        if not vid or vid not in self._el_voices_data:
+            return
+        self._el_voices_data[vid]["model_id"] = self._model_display_to_id(model_disp)
+        self._persist_el_voices_now()
+        self._refresh_el_voices_ui(keep_selection=vid)
+
+    def _on_el_dropdown_active_toggled(self):
+        choice = self.var_el_selected_voice.get()
+        vid = getattr(self, "_el_disp_to_vid", {}).get(choice)
+        if not vid or vid not in self._el_voices_data:
+            return
+        self._el_voices_data[vid]["enabled"] = bool(self.var_el_selected_active.get())
+        self._persist_el_voices_now()
+        self._refresh_el_voices_ui(keep_selection=vid)
+
+    def _refresh_el_voices_ui(self, keep_selection=None):
+        for w in self.el_voices_scroll.winfo_children():
+            w.destroy()
+
+        model_names = [m["name"] for m in self._el_models_list]
+        self.combo_el_model.configure(values=model_names)
+
+        if not self._el_voices_data:
+            ctk.CTkLabel(
+                self.el_voices_scroll,
+                text="Noch keine Stimmen geladen. Gib oben deinen ElevenLabs API Key ein und klicke auf '🔄 Meine Stimmen aus Account laden'.",
+                text_color="gray60"
+            ).pack(pady=30)
+            self.combo_el_voice.configure(values=["(Erst Stimmen laden)"])
+            self.var_el_selected_voice.set("(Erst Stimmen laden)")
+            return
+
+        self._el_disp_to_vid = {}
+        dropdown_items = []
+        sorted_items = sorted(self._el_voices_data.items(), key=lambda kv: (not kv[1].get("enabled", False), kv[1].get("name", "").lower()))
+
+        selected_disp = None
+        for vid, vinfo in sorted_items:
+            vname = vinfo.get("name", vid)
+            vcat = vinfo.get("category", "custom")
+            is_act = bool(vinfo.get("enabled", True))
+            mid = vinfo.get("model_id", "eleven_multilingual_v2")
+            mdisp = self._model_id_to_display(mid)
+
+            status_tag = "✅" if is_act else "⏸"
+            disp_str = f"{status_tag} {vname} [{vcat}]"
+            self._el_disp_to_vid[disp_str] = vid
+            dropdown_items.append(disp_str)
+            if keep_selection == vid or (selected_disp is None):
+                selected_disp = disp_str
+
+            row = ctk.CTkFrame(self.el_voices_scroll, fg_color=("gray85", "#262626"), corner_radius=8, border_width=1, border_color=("#10B981" if is_act else "gray40"))
+            row.pack(fill="x", padx=6, pady=4)
+
+            sw_var = ctk.BooleanVar(value=is_act)
+            def _toggle_row(v_id=vid, sv=sw_var):
+                self._el_voices_data[v_id]["enabled"] = bool(sv.get())
+                self._persist_el_voices_now()
+                self._refresh_el_voices_ui(keep_selection=v_id)
+
+            sw = ctk.CTkSwitch(row, text="", variable=sw_var, width=44, command=_toggle_row)
+            sw.pack(side="left", padx=(12, 4), pady=10)
+
+            lbl_title = ctk.CTkLabel(
+                row,
+                text=f"{vname}",
+                font=ctk.CTkFont(size=14, weight="bold"),
+                text_color=("#10B981" if is_act else "gray60"),
+                width=190,
+                anchor="w"
+            )
+            lbl_title.pack(side="left", padx=6)
+
+            ctk.CTkLabel(
+                row,
+                text=f"Kategorie: {vcat}  |  ID: {vid[:10]}...",
+                font=ctk.CTkFont(size=11),
+                text_color="gray60",
+                width=190,
+                anchor="w"
+            ).pack(side="left", padx=6)
+
+            m_var = ctk.StringVar(value=mdisp)
+            def _change_row_model(new_mdisp, v_id=vid):
+                self._el_voices_data[v_id]["model_id"] = self._model_display_to_id(new_mdisp)
+                self._persist_el_voices_now()
+                self._refresh_el_voices_ui(keep_selection=v_id)
+
+            m_combo = ctk.CTkComboBox(row, variable=m_var, values=model_names, width=230, command=_change_row_model)
+            m_combo.pack(side="right", padx=12, pady=8)
+
+        self.combo_el_voice.configure(values=dropdown_items)
+        if selected_disp:
+            self.var_el_selected_voice.set(selected_disp)
+            self._on_el_dropdown_voice_selected(selected_disp)
+
+        active_cnt = sum(1 for v in self._el_voices_data.values() if v.get("enabled", False))
+        self.lbl_el_status.configure(
+            text=f"✅ {len(self._el_voices_data)} Stimme(n) geladen  |  {active_cnt} Stimme(n) für den Action-Editor aktiviert.",
+            text_color="#10B981" if active_cnt > 0 else "#F59E0B"
+        )
+        bind_universal_scroll(self.el_voices_scroll)
 
     def save_elevenlabs_config(self):
         try:
-            with open(CONFIG_FILE, "r") as f:
-                cfg = yaml.safe_load(f)
-            if 'elevenlabs' not in cfg:
+            cfg = {}
+            if os.path.exists(CONFIG_FILE):
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    cfg = yaml.safe_load(f) or {}
+            if 'elevenlabs' not in cfg or not isinstance(cfg['elevenlabs'], dict):
                 cfg['elevenlabs'] = {}
-                
+
             cfg['elevenlabs']['enabled'] = bool(self.chkbx_elevenlabs_enabled.get())
-            cfg['elevenlabs']['api_key'] = self.ent_el_apikey.get()
+            cfg['elevenlabs']['api_key'] = self.ent_el_apikey.get().strip()
             try:
                 cfg['elevenlabs']['max_chars'] = int(self.ent_el_limit.get())
-            except:
-                cfg['elevenlabs']['max_chars'] = 200 # fallback
-                
-            with open(CONFIG_FILE, "w") as f:
-                yaml.dump(cfg, f)
-                
-            messagebox.showinfo("Success", "Elevenlabs Config saved!")
+            except Exception:
+                cfg['elevenlabs']['max_chars'] = 200
+
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
+
+            self._persist_el_voices_now()
+            messagebox.showinfo("Gespeichert", "ElevenLabs-Konfiguration & Stimmen-Einstellungen wurden gespeichert!")
         except Exception as e:
             messagebox.showerror("Error", f"Failed to save: {e}")
 
     def fetch_elevenlabs_voices(self):
-        api_key = self.ent_el_apikey.get()
+        api_key = self.ent_el_apikey.get().strip()
         if not api_key:
-             messagebox.showerror("Error", "Please provide an API Key first!")
-             return
-             
-        self.el_voices_textbox.delete("0.0", "end")
-        self.el_voices_textbox.insert("end", "Fetching voices...\n")
-        
+            messagebox.showerror("Error", "Bitte gib zuerst deinen ElevenLabs API Key ein!")
+            return
+
+        include_premade = bool(self.var_el_include_premade.get())
+        self.btn_el_fetch_voices.configure(state="disabled", text="⏳ Lade Stimmen & Modelle...")
+        self.lbl_el_status.configure(text="⏳ Verbinde mit ElevenLabs API...", text_color="#F59E0B")
+
         def do_fetch():
             import asyncio
             from platforms.elevenlabs_tts import ElevenLabsTTS
             tts = ElevenLabsTTS(api_key=api_key)
-            voices = asyncio.run(tts.fetch_voices())
-            
+
+            async def _fetch_both():
+                v_list = await tts.fetch_voices(include_premade=include_premade)
+                m_list = await tts.fetch_models()
+                return v_list, m_list
+
+            voices, models = asyncio.run(_fetch_both())
+
             def update_ui():
-                self.el_voices_textbox.delete("0.0", "end")
+                self.btn_el_fetch_voices.configure(state="normal", text="🔄 Meine Stimmen aus Account laden")
+                if models:
+                    self._el_models_list = models
                 if not voices:
-                    self.el_voices_textbox.insert("end", "No voices found or invalid API key.\n")
+                    self.lbl_el_status.configure(text="❌ Keine Stimmen gefunden oder API Key ungültig.", text_color="#EF4444")
                     return
+
+                new_map = {}
                 for v in voices:
-                    self.el_voices_textbox.insert("end", f"Name: {v['name']}  |  Category: {v['category']}\nVoice ID: {v['voice_id']}\n-----------------------------------\n")
-            
+                    vid = v.get("voice_id")
+                    if not vid:
+                        continue
+                    prev = self._el_voices_data.get(vid, {})
+                    # Default newly fetched "My Voices" to enabled=True so they immediately work in the dropdown
+                    new_map[vid] = {
+                        "voice_id": vid,
+                        "name": v.get("name", vid),
+                        "category": v.get("category", "custom"),
+                        "enabled": bool(prev.get("enabled", True)),
+                        "model_id": prev.get("model_id", "eleven_multilingual_v2")
+                    }
+                self._el_voices_data = new_map
+                self._persist_el_voices_now()
+                self._refresh_el_voices_ui()
+
             self.after(0, update_ui)
-            
+
         threading.Thread(target=do_fetch, daemon=True).start()
 
 if __name__ == "__main__":
     app = App()
     app.protocol("WM_DELETE_WINDOW", app.on_closing)
     app.mainloop()
+

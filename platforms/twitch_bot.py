@@ -115,10 +115,13 @@ class TwitchBot(commands.Bot):
         self._joined_channels = []
         # Cache für Badges
         self.badge_map = {}
-        
+        # Cache für Kanal-Logos & Namen (room_id -> {"name": str, "logo": str})
+        self.room_info_cache = {}
+        self._dedup_bits_ts = {}
+
         # First Words Cache (Session based)
         self.seen_users = set()
-        
+
         # EventSub (Twitch's modern replacement for deprecated PubSub)
         try:
             self.eventsub = eventsub.EventSubWSClient(self)
@@ -129,13 +132,43 @@ class TwitchBot(commands.Bot):
         # PubSub (Legacy Fallback)
         self.pubsub = pubsub.PubSubPool(self)
 
+    async def _resolve_room_info(self, room_id: str) -> dict:
+        """Resolves a Twitch broadcaster/room ID to its display name and profile_image_url (cached)."""
+        if not room_id:
+            return {"name": self.channel_name, "logo": ""}
+        rid = str(room_id)
+        if rid in self.room_info_cache:
+            return self.room_info_cache[rid]
+
+        info = {"name": self.channel_name if rid == str(self.channel_id) else rid, "logo": ""}
+        try:
+            headers = {
+                "Client-Id": self._http.client_id,
+                "Authorization": f"Bearer {self._http.token.replace('oauth:', '')}"
+            }
+            url = f"https://api.twitch.tv/helix/users?id={rid}"
+            async with self._http.session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    users = data.get("data", [])
+                    if users:
+                        u = users[0]
+                        info = {
+                            "name": u.get("display_name") or u.get("login") or rid,
+                            "logo": u.get("profile_image_url") or ""
+                        }
+                        self.room_info_cache[rid] = info
+        except Exception as e:
+            print(f"[Twitch] Error resolving room info for {rid}: {e}")
+        return info
+
     async def event_eventsub_notification_channel_reward_redeem(self, payload: eventsub.NotificationEvent):
         """Wird aufgerufen wenn Channel Points via EventSub eingelöst wurden"""
         try:
             event = payload.data
             user_name = event.user.name if hasattr(event.user, 'name') else str(event.user)
             print(f"[Twitch EventSub] Redemption: {event.reward.title} by {user_name}")
-            
+
             data = {
                 "reward_title": event.reward.title,
                 "reward_cost": event.reward.cost,
@@ -146,11 +179,87 @@ class TwitchBot(commands.Bot):
                 "redemption_id": event.id,
                 "reward_id": event.reward.id
             }
-            
+
             await self.event_server.broadcast("TwitchRedemption", data)
-            
+
         except Exception as e:
             print(f"[Twitch EventSub Error] {e}")
+
+    async def event_eventsub_notification_stream_start(self, payload: eventsub.NotificationEvent):
+        """Wird aufgerufen wenn der Twitch Stream online geht (stream.online)."""
+        try:
+            event = payload.data
+            bc_name = event.broadcaster.name if hasattr(event, 'broadcaster') and event.broadcaster else self.channel_name
+            s_type = getattr(event, 'type', 'live') or 'live'
+            print(f"[Twitch EventSub] Stream gestartet: {bc_name} ({s_type})")
+            data = {
+                "type": "twitch_stream_start",
+                "user": bc_name,
+                "broadcaster": bc_name,
+                "stream_type": s_type,
+                "message": f"🟢 Twitch Stream von {bc_name} ist jetzt LIVE!"
+            }
+            await self.event_server.broadcast("SystemEvent", data)
+        except Exception as e:
+            print(f"[Twitch EventSub StreamStart Error] {e}")
+
+    async def event_eventsub_notification_stream_end(self, payload: eventsub.NotificationEvent):
+        """Wird aufgerufen wenn der Twitch Stream beendet wird (stream.offline)."""
+        try:
+            event = payload.data
+            bc_name = event.broadcaster.name if hasattr(event, 'broadcaster') and event.broadcaster else self.channel_name
+            print(f"[Twitch EventSub] Stream beendet: {bc_name}")
+            data = {
+                "type": "twitch_stream_end",
+                "user": bc_name,
+                "broadcaster": bc_name,
+                "message": f"🔴 Twitch Stream von {bc_name} wurde beendet."
+            }
+            await self.event_server.broadcast("SystemEvent", data)
+        except Exception as e:
+            print(f"[Twitch EventSub StreamEnd Error] {e}")
+
+    async def event_eventsub_notification_followV2(self, payload: eventsub.NotificationEvent):
+        """Wird aufgerufen bei einem neuen Follower auf Twitch (channel.follow v2)."""
+        try:
+            event = payload.data
+            user_name = event.user.name if hasattr(event, 'user') and event.user else "Jemand"
+            print(f"[Twitch EventSub] Neuer Follower: {user_name}")
+            data = {
+                "type": "twitch_follow",
+                "user": user_name,
+                "message": f"❤️ {user_name} folgt jetzt dem Kanal!"
+            }
+            await self.event_server.broadcast("SystemEvent", data)
+        except Exception as e:
+            print(f"[Twitch EventSub Follow Error] {e}")
+
+    async def event_eventsub_notification_cheer(self, payload: eventsub.NotificationEvent):
+        """Wird aufgerufen wenn Bits gecheert werden (channel.cheer)."""
+        try:
+            event = payload.data
+            is_anon = getattr(event, 'is_anonymous', False)
+            user_name = "Anonym" if is_anon else (event.user.name if hasattr(event, 'user') and event.user else "Jemand")
+            bits_count = int(getattr(event, 'bits', 0) or 0)
+            cheer_msg = getattr(event, 'message', '') or ''
+            now = datetime.datetime.now().timestamp()
+            dedup_key = f"{user_name.lower()}:{bits_count}"
+            if now - self._dedup_bits_ts.get(dedup_key, 0) < 4.0:
+                return
+            self._dedup_bits_ts[dedup_key] = now
+
+            print(f"[Twitch EventSub] Cheer: {user_name} ({bits_count} Bits): {cheer_msg}")
+            data = {
+                "type": "twitch_bits",
+                "user": user_name,
+                "bits": bits_count,
+                "user_message": cheer_msg,
+                "message": f"💎 {user_name} hat {bits_count} Bits gesendet! {cheer_msg}".strip()
+            }
+            await self.event_server.broadcast("SystemEvent", data)
+        except Exception as e:
+            print(f"[Twitch EventSub Cheer Error] {e}")
+
 
     async def event_pubsub_channel_points(self, event: pubsub.PubSubChannelPointsMessage):
         """Wird aufgerufen wenn Channel Points eingelöst wurden"""
@@ -336,12 +445,21 @@ class TwitchBot(commands.Bot):
             if users:
                 channel_id = users[0].id
                 self.channel_id = channel_id
-                
+                try:
+                    self.room_info_cache[str(channel_id)] = {
+                        "name": getattr(users[0], "display_name", None) or self.channel_name,
+                        "logo": str(getattr(users[0], "profile_image", "") or "")
+                    }
+                    # Also ensure full Helix URL is cached
+                    await self._resolve_room_info(str(channel_id))
+                except Exception:
+                    pass
+
                 # --- EVENTSUB SUBSCRIBE (Modern Twitch Realtime Events) ---
                 eventsub_ok = False
                 if getattr(self, 'eventsub', None):
+                    raw_token = self._http.token.replace("oauth:", "")
                     try:
-                        raw_token = self._http.token.replace("oauth:", "")
                         await self.eventsub.subscribe_channel_points_redeemed(
                             broadcaster=channel_id,
                             token=raw_token
@@ -349,7 +467,33 @@ class TwitchBot(commands.Bot):
                         eventsub_ok = True
                         print("[Twitch EventSub] Channel Points erfolgreich über EventSub abonniert.")
                     except Exception as e:
-                        print(f"[Twitch EventSub] Fehler beim Abonnieren: {e}")
+                        print(f"[Twitch EventSub] Fehler beim Abonnieren von Channel Points: {e}")
+
+                    # Subscribe Stream Start / Stream End
+                    try:
+                        await self.eventsub.subscribe_channel_stream_start(broadcaster=channel_id, token=raw_token)
+                        await self.eventsub.subscribe_channel_stream_end(broadcaster=channel_id, token=raw_token)
+                        print("[Twitch EventSub] Stream Start & Stream End erfolgreich abonniert.")
+                    except Exception as e:
+                        print(f"[Twitch EventSub] Hinweis Stream Start/End Abo: {e}")
+
+                    # Subscribe New Followers (channel.follow v2)
+                    try:
+                        await self.eventsub.subscribe_channel_follows_v2(
+                            broadcaster=channel_id,
+                            moderator=channel_id,
+                            token=raw_token
+                        )
+                        print("[Twitch EventSub] Neue Follower (FollowV2) erfolgreich abonniert.")
+                    except Exception as e:
+                        print(f"[Twitch EventSub] Hinweis Follower-Abo (ggf. Twitch-Login erneuern für Scope 'moderator:read:followers'): {e}")
+
+                    # Subscribe Bits / Cheers (channel.cheer)
+                    try:
+                        await self.eventsub.subscribe_channel_cheers(broadcaster=channel_id, token=raw_token)
+                        print("[Twitch EventSub] Bits / Cheers erfolgreich abonniert.")
+                    except Exception as e:
+                        print(f"[Twitch EventSub] Hinweis Bits/Cheer-Abo (ggf. Twitch-Login erneuern für Scope 'bits:read'): {e}")
 
                 # --- PUBSUB SUBSCRIBE (Legacy Fallback nur falls EventSub nicht aktiv) ---
                 if not eventsub_ok:
@@ -416,12 +560,11 @@ class TwitchBot(commands.Bot):
             traceback.print_exc()
 
     async def fetch_custom_rewards(self):
-        """Holt alle Custom Rewards vom Kanal und speichert sie."""
+        """Holt alle Custom Rewards vom Kanal und speichert sie inkl. Image-URLs."""
         if not self.channel_id: return
 
         try:
             print("[Twitch] Abrufen der Kanalpunkte-Rewards...")
-            # TwitchIO hat keine direkte Methode, wir nutzen die API Session
             headers = {
                 "Client-Id": self._http.client_id,
                 "Authorization": f"Bearer {self._http.token.replace('oauth:', '')}"
@@ -436,10 +579,18 @@ class TwitchBot(commands.Bot):
                     # Speichern
                     simplified = []
                     for r in rewards:
+                        img_obj = r.get("image") or r.get("default_image") or {}
                         simplified.append({
                             "title": r['title'],
                             "id": r['id'],
-                            "cost": r['cost']
+                            "cost": r['cost'],
+                            "is_enabled": r.get("is_enabled", True),
+                            "background_color": r.get("background_color", "#9146FF"),
+                            "prompt": r.get("prompt", ""),
+                            "is_user_input_required": r.get("is_user_input_required", False),
+                            "image": r.get("image"),
+                            "default_image": r.get("default_image"),
+                            "image_url": img_obj.get("url_2x") or img_obj.get("url_1x") or ""
                         })
                     
                     with open("available_rewards.json", "w", encoding="utf-8") as f:
@@ -663,13 +814,24 @@ class TwitchBot(commands.Bot):
         # though keep existing boolean as primary source if available.
         # TwitchIO 'is_mod' is reliable.
 
-        # Check if message is from a shared chat in another channel
+        # Check if message is from a shared chat in another channel & resolve channel logo for EVERY message
         is_shared = False
+        has_shared_chat_session = False
+        source_room_id = str(self.channel_id) if self.channel_id else ""
         if message.tags:
             source_room = message.tags.get('source-room-id')
             room_id = message.tags.get('room-id')
-            if source_room and source_room != room_id:
-                is_shared = True
+            if source_room:
+                has_shared_chat_session = True
+                source_room_id = str(source_room)
+                if room_id and str(source_room) != str(room_id):
+                    is_shared = True
+            elif room_id:
+                source_room_id = str(room_id)
+
+        room_info = await self._resolve_room_info(source_room_id)
+        source_channel_name = room_info.get("name") or self.channel_name
+        source_channel_logo = room_info.get("logo") or ""
 
         # Check if message is emote-only (all non-whitespace is covered by emotes)
         emote_only = False
@@ -689,17 +851,40 @@ class TwitchBot(commands.Bot):
             "is_vip": is_vip,
             "is_subscriber": is_subscriber,
             "is_broadcaster": is_broadcaster,
-            "color": color, 
+            "color": color,
             "timestamp": str(datetime.datetime.now()),
             "emotes": emotes,
             "badges": msg_badges,
             "is_first_message": author_name.lower() not in self.seen_users,
             "emote_only": emote_only,
-            "is_shared": is_shared
+            "is_shared": is_shared,
+            "has_shared_chat_session": has_shared_chat_session,
+            "source_channel_name": source_channel_name,
+            "source_channel_logo": source_channel_logo,
         }
 
         # 3. An alle WebSocket-Clients senden (Overlays empfangen das jetzt!)
         await self.event_server.broadcast("ChatMessage", chat_data)
+
+        # --- BITS / CHEER IRC FALLBACK ---
+        if message.tags and message.tags.get("bits"):
+            try:
+                bits_count = int(message.tags.get("bits") or 0)
+                if bits_count > 0:
+                    now = datetime.datetime.now().timestamp()
+                    dedup_key = f"{author_name.lower()}:{bits_count}"
+                    if now - self._dedup_bits_ts.get(dedup_key, 0) >= 4.0:
+                        self._dedup_bits_ts[dedup_key] = now
+                        print(f"[Twitch Chat Cheer] {author_name} ({bits_count} Bits): {message.content}")
+                        await self.event_server.broadcast("SystemEvent", {
+                            "type": "twitch_bits",
+                            "user": author_name,
+                            "bits": bits_count,
+                            "user_message": message.content,
+                            "message": f"💎 {author_name} hat {bits_count} Bits gesendet! {message.content}".strip()
+                        })
+            except Exception as e:
+                print(f"[Twitch Bits Tag Error] {e}")
 
         # --- FIRST WORDS TRIGGER ---
         # Ignore own messages (Echo) or specific users if needed? No, generic.
@@ -747,25 +932,12 @@ class TwitchBot(commands.Bot):
     async def ping(self, ctx: commands.Context):
         """Ein einfacher Test-Befehl"""
         await ctx.send(f"Pong! @{ctx.author.name}")
-        # Wir können auch ein Event senden, dass ein Command ausgeführt wurde
-        # Wir können auch ein Event senden, dass ein Command ausgeführt wurde
         await self.event_server.broadcast("CommandTriggered", {"command": "ping", "user": ctx.author.name})
 
     # --- EVENTS (Subs, Raids, etc.) ---
     async def event_subscription(self, payload):
         """Wird bei einem Sub / Resub ausgelöst"""
-        # payload is a SubscriptionEvent or similar depending on version, 
-        # but in recent twitchio it might be event_usernotice or specific subscription event
-        # We will use a safe approach extracting data
-        
-        # Note: TwitchIO 2.x often differs. For safety, we use manual construction or event_raw_usernotice if unsure,
-        # but let's try the standard hook first.
-        # Actually payload for event_subscription in 2.10 might be a dict or object. 
-        # Let's assume standard parameters.
-        
         user_name = payload.user.name if payload.user else "Unknown"
-        # Type: 'sub', 'resub', 'subgift', etc.
-        # Simple message construction
         msg = f"New Subscription: {user_name}!"
         
         data = {
@@ -778,12 +950,7 @@ class TwitchBot(commands.Bot):
 
     async def event_raid(self, users):
         """Wird bei einem Raid ausgelöst"""
-        # users is a list of User objects (raiders)
-        # Note: Usually providing the raider name is tricky in simple callbacks.
-        # Often easier to capture from chat message "x is raiding with y viewers"
         print("[Twitch Event] Raid detected")
-        # For now, we might receive a notification or chat message.
-        # If this event triggers, we just say "Raid detected"
         pass
     
     # Using event_raw_usernotice is often more reliable for all alerts
@@ -800,7 +967,7 @@ class TwitchBot(commands.Bot):
                months = tags.get('msg-param-cumulative-months', '1')
                event_text = f"★ {display_name} ist seit {months} Monaten dabei!"
                
-           data = {"type": "sub", "message": event_text}
+           data = {"type": "sub", "message": event_text, "user": display_name}
            await self.event_server.broadcast("SystemEvent", data)
            
         elif msg_id == 'raid':
@@ -850,20 +1017,17 @@ class TwitchBot(commands.Bot):
     @commands.command()
     async def testsub(self, ctx: commands.Context):
         """Simuliert einen Sub"""
-        # Broadcaster ist auch erlaubt
         if not ctx.author.is_mod and ctx.author.name.lower() != self.channel_name.lower(): 
             print(f"[Command] Permission denied for {ctx.author.name}")
             return
             
         print(f"[Command] !testsub triggered by {ctx.author.name}")
-        data = {"type": "sub", "message": f"★ {ctx.author.name} hat abonniert! (Test)"}
+        data = {"type": "sub", "user": ctx.author.name, "message": f"★ {ctx.author.name} hat abonniert! (Test)"}
         await self.event_server.broadcast("SystemEvent", data)
 
     async def event_command_error(self, ctx, error):
         if isinstance(error, commands.CommandNotFound):
-            # Ignore command not found errors, as they might be handled by ActionEngine
             return
-        
         print(f"[Twitch Command Error] {error}")
 
     @commands.command()
@@ -904,3 +1068,32 @@ class TwitchBot(commands.Bot):
             "streak_count": 5
         }
         await self.event_server.broadcast("SystemEvent", data)
+
+    @commands.command()
+    async def testfollow(self, ctx: commands.Context):
+        """Simuliert einen neuen Follower"""
+        if not ctx.author.is_mod and ctx.author.name.lower() != self.channel_name.lower():
+            return
+        print(f"[Command] !testfollow triggered by {ctx.author.name}")
+        data = {
+            "type": "twitch_follow",
+            "user": ctx.author.name,
+            "message": f"❤️ {ctx.author.name} folgt jetzt dem Kanal! (Test)"
+        }
+        await self.event_server.broadcast("SystemEvent", data)
+
+    @commands.command()
+    async def testbits(self, ctx: commands.Context):
+        """Simuliert einen Cheer / Bits"""
+        if not ctx.author.is_mod and ctx.author.name.lower() != self.channel_name.lower():
+            return
+        print(f"[Command] !testbits triggered by {ctx.author.name}")
+        data = {
+            "type": "twitch_bits",
+            "user": ctx.author.name,
+            "bits": 100,
+            "user_message": "Cheer100 Test-Bits!",
+            "message": f"💎 {ctx.author.name} hat 100 Bits gesendet! Cheer100 Test-Bits!"
+        }
+        await self.event_server.broadcast("SystemEvent", data)
+

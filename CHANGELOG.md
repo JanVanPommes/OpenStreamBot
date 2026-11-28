@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.6.6] - 2026-11-28 (Unstable)
+### Added
+- **Multi-Instance Cloud & Private NAS Auto-Sync (`core/sync_manager.py`)**:
+  - Automatic 100% synchronization across multiple OpenStreamBot instances (e.g., Linux ↔ Windows) via **Google Drive API v3 (OAuth2)**, **Local Sync Folder** (Google Drive Desktop, SMB/NFS NAS mount, Synology Drive, Nextcloud, OneDrive), or **Direct WebDAV NAS**.
+  - **2-Phase Resumable Streaming Sync**: Phase 1 instantly syncs and checkpoints lightweight bot data (`actions.yaml`, `config.yaml`, `variables.json`, `elevenlabs_voices.json`, OAuth tokens, Shorts cache, counters), while Phase 2 streams all Sound Alerts, C# scripts, and full Music Playlist folders in 8 MB resumable chunks with remote size/mtime deduplication and live per-file progress in the Launcher.
+  - **Cross-OS Path Rewriting & Audio Device Mapping**: Automatically converts media & playlist folder paths between Linux and Windows and provides a dedicated **Cross-OS Audio Device Mapping** dialog in the Launcher.
+  - Optional PBKDF2/SHA-256 authenticated vault encryption for sensitive credentials and 1-click Google Drive API activation assistant.
+- **Global Variables System – Streamer.bot Style (`core/variable_manager.py`)**:
+  - Full Global & User-scoped variable engine supporting **Persistent** (`variables.json`) and **Session** (RAM) variables with automatic two-way compatibility for legacy `counter_*.txt` files.
+  - New Sub-Actions: **🌐 Globale Variable setzen (`global_set`)** (`set`, `increment`, `decrement`, `multiply`, `divide`, `append`, `reset`, `delete`), **📥 Globale Variable lesen (`global_get`)**, and **🔀 Bedingung (`logic_if`)** (`==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`, `starts_with`, `ends_with` with `continue`, `trigger_action`, `chat`, or `break` branches).
+  - Dedicated **🌐 Variablen** live manager dialog in the Action Editor and automatic `%name%` / `%global.name%` / `%userglobal.name%` template replacement across all sub-actions.
+- **ElevenLabs "My Voices" Manager, V2/V2.5/V3/V4 Models & Action Dropdown (`platforms/elevenlabs_tts.py`)**:
+  - Redesigned the **ElevenLabs** tab in the Launcher to fetch your personal/cloned/saved account voices, toggle individual voices active/inactive, and assign model versions (**Eleven Multilingual v2**, **Flash v2.5**, **Turbo v2.5**, **Eleven v3**, **Eleven v4** with full inline `[audio tag]` & sound performance support).
+  - Replaced manual Voice ID text entry in the **ElevenLabs TTS** sub-action with an intuitive **Active Voices Dropdown**, dynamically resolving each voice's live configured model version.
+- **Twitch Shared Chat Channel Logos in Web Dashboard (`interface/app.js`, `platforms/twitch_bot.py`)**:
+  - Automatically resolves and caches broadcaster profile avatars via Twitch Helix API (`source-room-id` / `room-id`) and renders the circular channel logo with tooltip before every Twitch chat message (purple ring for home channel, teal ring for guest/co-op Shared Chat messages).
+- **Twitch Channel Point Reward Icons & 3-Size PNG Converter (`interface/gui_rewards.py`)**:
+  - Displays live Twitch reward icons directly in the Launcher's Channel Points Rewards list.
+  - Added a built-in **Reward Logo Preview & 3-Size Converter** in the Create/Edit Reward dialog that automatically center-crops and exports any image into Twitch's required `28×28`, `56×56`, and `112×112` PNG resolutions alongside a 1-click shortcut to the Twitch Creator Dashboard.
+- **4 New Twitch EventSub Action Triggers**:
+  - **🟢 Twitch: Stream gestartet (`twitch_stream_start`)** (`%broadcaster%`, `%stream_type%`)
+  - **🔴 Twitch: Stream beendet (`twitch_stream_end`)** (`%broadcaster%`)
+  - **❤️ Twitch: Neuer Follower (`twitch_follow`)** (`%user%`, `%message%`, testable via `!testfollow`)
+  - **💎 Twitch: Bits empfangen / Cheer (`twitch_bits`)** with configurable `min_bits` threshold via EventSub + IRC tag fallback (`%user%`, `%bits%`, `%user_message%`, `%message%`, testable via `!testbits`).
+- **OBS Source Visibility Sub-Action (`obs_set_source_visibility`)**:
+  - Added **👁️ OBS Quelle aktivieren/deaktivieren** supporting **Show (`on`)**, **Hide (`off`)**, and **Toggle (`toggle`)**, automatic current scene detection (`(Aktuelle Szene)`), nested OBS group support, live scene/source fetching from OBS, and an optional auto-revert **Duration** timer.
+
+### Fixed
+- **Cross-Platform C# Script Execution on Windows & Linux (`core/csharp_runner.py`)**:
+  - Fixed `execute_csharp` failing on Windows systems without `dotnet-script` by compiling `.cs`/`.csx`/inline scripts via `.NET SDK` (`dotnet build`) or built-in Windows Framework `csc.exe` with automatic top-level statement wrapping, SHA-256 binary caching in `.csharp_cache/`, `CREATE_NO_WINDOW`, and `SetVar:` / `SetGlobalVar:` / `SetUserVar:` variable capture.
+- **Complete Profile & `.osbbackup` Export/Import (`core/profile_manager.py`, `core/backup_manager.py`)**:
+  - Fixed missing YouTube/Twitch auth and cache files (`client_secret.json`, `token_youtube.json`, `token_twitch.json`, `shorts_available.json`, `shorts_history.json`, `variables.json`, `elevenlabs_voices.json`, `counter_*.txt`) during profile saves and full `.osbbackup` exports, ensuring auth files stay in the bot root directory instead of being relocated into `assets/`.
+
 ## [0.6.5] - 2026-11-18 (Unstable)
 ### Fixed
 - **Sequential Queue Execution for Random Action Groups (`random_action_group`)**:

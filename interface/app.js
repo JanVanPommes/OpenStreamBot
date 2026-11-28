@@ -168,6 +168,15 @@ function addChatMessage(msgData) {
         // platformIcon = '<span style="color:red; margin-right:4px;">▶</span>'; 
     }
 
+    // Kanal-Logo (Shared Chat / Twitch Kanal-Avatar vor jeder Nachricht wie bei Twitch)
+    let channelLogoHtml = "";
+    if (msgData.source_channel_logo) {
+        const chName = escapeHtml(msgData.source_channel_name || "Twitch");
+        const borderCol = msgData.is_shared ? "#00E5CB" : "#9146FF";
+        const sharedTag = msgData.is_shared ? ` (Koop-Chat: ${chName})` : ` (Kanal: ${chName})`;
+        channelLogoHtml = `<img src="${msgData.source_channel_logo}" alt="${chName}" title="Chat: ${chName}${sharedTag}" class="channel-logo-badge" style="width: 1.25em; height: 1.25em; border-radius: 50%; vertical-align: middle; margin-right: 5px; border: 1.5px solid ${borderCol}; object-fit: cover;">`;
+    }
+
     let firstMessageBadge = "";
     if (msgData.is_first_message) {
         firstMessageBadge = `<span style="background-color: #ffd700; color: #000; padding: 2px 4px; border-radius: 4px; font-size: 0.8em; margin-right: 5px; font-weight: bold;" title="Erste Nachricht heute">FIRST</span>`;
@@ -175,6 +184,7 @@ function addChatMessage(msgData) {
 
     div.innerHTML = `
         <span class="timestamp">${time}</span>
+        ${channelLogoHtml}
         <span class="badges">${badgesHtml}</span>
         ${firstMessageBadge}
         <span class="username" style="color: ${userColor}">${platformIcon}${msgData.user}:</span>

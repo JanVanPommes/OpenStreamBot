@@ -15,6 +15,10 @@ else:
 TRIGGER_DISPLAY_NAMES = {
     "twitch_command": "💬 Twitch: Chat-Befehl",
     "youtube_command": "📺 YouTube: Chat-Befehl",
+    "twitch_stream_start": "🟢 Twitch: Stream gestartet",
+    "twitch_stream_end": "🔴 Twitch: Stream beendet",
+    "twitch_follow": "❤️ Twitch: Neuer Follower",
+    "twitch_bits": "💎 Twitch: Bits empfangen (Cheer)",
     "twitch_raid": "⚔️ Twitch: Raid empfangen",
     "twitch_sub": "⭐ Twitch: Neuer Subscriber",
     "twitch_redemption": "💎 Twitch: Kanalpunkt-Einlösung",
@@ -39,11 +43,15 @@ SUB_ACTION_DISPLAY_NAMES = {
     "playlist": "🎵 Playlist starten",
     "stop_playlist": "⏹️ Playlist stoppen",
     "obs_set_scene": "🎬 OBS Szene wechseln",
+    "obs_set_source_visibility": "👁️ OBS Quelle aktivieren/deaktivieren",
     "youtube_random_short": "📱 YouTube Short abspielen",
     "trigger_action": "🔗 Action auslösen",
     "set_volume": "🔈 Lautstärke ändern",
     "set_action_state": "🔀 Action-Status ändern",
     "queue_control": "📋 Queue steuern (Start/Pause/Stopp)",
+    "global_set": "🌐 Globale Variable setzen (Set / + / −)",
+    "global_get": "📥 Globale Variable lesen (Get)",
+    "logic_if": "🔀 Bedingung (If / Else Variable)",
     "twitch_create_clip": "🎬 Twitch Clip erstellen",
     "twitch_enable_reward": "💎 Twitch: Reward aktivieren",
     "twitch_disable_reward": "💎 Twitch: Reward deaktivieren",
@@ -56,6 +64,10 @@ SUB_ACTION_DISPLAY_NAMES = {
 TRIGGER_CONTEXT_VARS = {
     "twitch_command": ["%user%", "%message%"],
     "youtube_command": ["%user%", "%message%"],
+    "twitch_stream_start": ["%broadcaster%", "%user%", "%stream_type%", "%message%"],
+    "twitch_stream_end": ["%broadcaster%", "%user%", "%message%"],
+    "twitch_follow": ["%user%", "%message%"],
+    "twitch_bits": ["%user%", "%bits%", "%user_message%", "%message%"],
     "twitch_raid": ["%user%", "%game%", "%viewers%", "%message%"],
     "twitch_sub": ["%user%", "%message%"],
     "twitch_redemption": ["%user%", "%input%", "%message%"],
@@ -160,10 +172,13 @@ class ActionEditorFrame(ctk.CTkFrame):
         self.var_queue.trace_add("write", lambda *args: self.on_header_change())
 
         self.btn_test_action = ctk.CTkButton(self.header_frame, text="▶ Testen", width=65, fg_color="#10B981", hover_color="#059669", command=self.test_current_action)
-        self.btn_test_action.pack(side="right", padx=4)
+        self.btn_test_action.pack(side="right", padx=3)
 
         self.btn_manage_queues = ctk.CTkButton(self.header_frame, text="⚙ Queues", width=65, fg_color="#6366F1", hover_color="#4F46E5", command=self.open_queue_manager)
-        self.btn_manage_queues.pack(side="right", padx=4)
+        self.btn_manage_queues.pack(side="right", padx=3)
+
+        self.btn_manage_vars = ctk.CTkButton(self.header_frame, text="🌐 Variablen", width=75, fg_color="#0EA5E9", hover_color="#0284C7", command=self.open_variables_manager)
+        self.btn_manage_vars.pack(side="right", padx=3)
 
         # Enabled Switch
         self.var_enabled = ctk.BooleanVar(value=True)
@@ -260,6 +275,8 @@ class ActionEditorFrame(ctk.CTkFrame):
         data = {'actions': self.actions}
         with open(self.config_file, 'w') as f:
             yaml.dump(data, f)
+        if hasattr(self.master, 'sync_manager') and self.master.sync_manager:
+            self.master.sync_manager.schedule_auto_push()
         messagebox.showinfo("Saved", "Actions saved! (Reloading...)")
         self._send_reload_signal()
 
@@ -518,23 +535,32 @@ class ActionEditorFrame(ctk.CTkFrame):
             self.combo_queue.configure(values=self.get_queue_names(include_parallel=True, include_all=False))
 
     def _update_context_vars(self, triggers):
-        """Update the context variables info panel based on the action's triggers."""
-        if not triggers:
-            self.lbl_vars_content.configure(text="Keine Trigger konfiguriert")
-            return
-        
-        # Collect all unique variables from all triggers
+        """Update the context variables info panel based on the action's triggers and global variables."""
         all_vars = set()
-        for t in triggers:
+        for t in (triggers or []):
             t_type = t.get('type', '')
             vars_list = TRIGGER_CONTEXT_VARS.get(t_type, [])
             all_vars.update(vars_list)
-        
+
+        global_vars_str = ""
+        try:
+            from core.variable_manager import VariableManager
+            vm = VariableManager(base_dir=BASE_DIR)
+            g_names = sorted(set(vm.persisted_global.keys()) | set(vm.session_global.keys()))
+            if g_names:
+                global_vars_str = "  |  🌐 Global: " + "  ".join(f"%{n}%" for n in g_names[:12])
+                if len(g_names) > 12:
+                    global_vars_str += f" (+{len(g_names)-12})"
+        except Exception:
+            pass
+
         if all_vars:
-            vars_text = "  ".join(sorted(all_vars))
+            vars_text = "Trigger: " + "  ".join(sorted(all_vars)) + global_vars_str
             self.lbl_vars_content.configure(text=vars_text)
+        elif global_vars_str:
+            self.lbl_vars_content.configure(text=global_vars_str.lstrip("  |  "))
         else:
-            self.lbl_vars_content.configure(text="Keine Variablen verfügbar")
+            self.lbl_vars_content.configure(text="Keine Trigger-Variablen (Globale Variablen mit %name% nutzbar)")
 
     # --- SCROLL FIX (Universal hierarchy-traversal container mouse wheel routing) ---
     def _on_mouse_wheel(self, event):
@@ -701,6 +727,14 @@ class ActionEditorFrame(ctk.CTkFrame):
         engine = getattr(self, 'action_engine', None)
         QueueManagerDialog(self, action_engine=engine)
 
+    def open_variables_manager(self):
+        """Opens the Global Variables Manager Dialog (Streamer.bot style)."""
+        engine = getattr(self, 'action_engine', None)
+        dlg = GlobalVariablesDialog(self, action_engine=engine)
+        self.wait_window(dlg)
+        if self.current_action:
+            self._update_context_vars(self.current_action.get('triggers', []))
+
     def commit_current_changes(self):
         if self.current_action:
             self.current_action['name'] = self.var_action_name.get()
@@ -756,6 +790,7 @@ class ActionEditorFrame(ctk.CTkFrame):
                 text += f": {t['command']} [{perm}]"
             elif 'scene_name' in t: text += f": {t['scene_name']}"
             elif 'min_viewers' in t: text += f" (>{t['min_viewers']})"
+            elif 'min_bits' in t: text += f" (≥{t['min_bits']} Bits)"
             elif 'interval' in t: text += f" ({t['interval']}s)"
             elif 'reward_title' in t: text += f": {t['reward_title']}"
             elif t['type'] in ['twitch_first_message', 'youtube_first_message'] and t.get('user'): text += f" (User: {t['user']})"
@@ -804,6 +839,20 @@ class ActionEditorFrame(ctk.CTkFrame):
                     summary += f": -> {s['action_name']}"
                     if s.get('var_name'):
                         summary += f" ({s['var_name']}={s.get('var_value')})"
+            elif s['type'] == 'obs_set_source_visibility':
+                sc_label = s.get('scene') or 'Aktuelle Szene'
+                src_label = s.get('source_name', '?')
+                st_label = {'on': 'Einblenden (ON)', 'off': 'Ausblenden (OFF)', 'toggle': 'Toggle'}.get(s.get('state', 'on'), s.get('state', 'on'))
+                dur_val = int(float(s.get('duration', 0) or 0))
+                dur_txt = f" ({dur_val}s)" if dur_val > 0 else ""
+                summary += f": [{sc_label}] '{src_label}' -> {st_label}{dur_txt}"
+            elif s['type'] == 'elevenlabs_tts':
+                from platforms.elevenlabs_tts import resolve_voice_model
+                vid = s.get('voice_id', '')
+                v_name = s.get('voice_name') or vid[:10]
+                live_model = resolve_voice_model(vid, s.get('model_id'))
+                t_preview = (s.get('text') or '')[:20]
+                summary += f": [{v_name} | {live_model}] '{t_preview}...'"
             elif s['type'] == 'queue_control':
                 q_target = s.get('queue_name', 'Default')
                 if str(q_target).lower() in ('all', 'alle', 'alle queues', '*'):
@@ -825,6 +874,22 @@ class ActionEditorFrame(ctk.CTkFrame):
                     dur = 0
                 dur_str = f" ({dur}s)" if dur > 0 and q_act in ('pause', 'start', 'resume', 'toggle', 'stop') else ""
                 summary += f": [{q_target}] -> {act_str}{dur_str}"
+            elif s['type'] == 'global_set':
+                v_name = s.get('var_name', '?')
+                op = s.get('operation', 'set')
+                val = s.get('value', '')
+                p_badge = "💾" if s.get('persisted', True) else "⏱"
+                summary += f": {p_badge} %{v_name}% [{op} {val}]"
+            elif s['type'] == 'global_get':
+                v_name = s.get('var_name', '?')
+                dest = s.get('dest_var') or v_name
+                summary += f": %{v_name}% -> %{dest}%"
+            elif s['type'] == 'logic_if':
+                v_name = s.get('var_name', '?')
+                op = s.get('operator', '==')
+                c_val = s.get('compare_value', '')
+                t_do = s.get('then_do', 'continue')
+                summary += f": Wenn %{v_name}% {op} '{c_val}' -> {t_do}"
             elif s['type'] == 'random_action_group':
                 summary += f": {len(s.get('targets', []))} Actions"
             elif s['type'] in ['twitch_enable_reward', 'twitch_disable_reward']:
@@ -1117,6 +1182,72 @@ class SubActionDialog(ctk.CTkToplevel):
             entry.insert(0, get_val('scene'))
             entry.pack(fill="x", pady=5)
             self.widgets['scene'] = entry
+
+        elif choice == "obs_set_source_visibility":
+            ctk.CTkLabel(self.frame_config, text="OBS Szene (leer oder '(Aktuelle Szene)' für aktive Szene):").pack(anchor="w")
+            scene_var = ctk.StringVar(value=get_val('scene', '(Aktuelle Szene)') or '(Aktuelle Szene)')
+            scene_combo = ctk.CTkComboBox(self.frame_config, variable=scene_var, values=["(Aktuelle Szene)"])
+            scene_combo.pack(fill="x", pady=4)
+            self.widgets['scene'] = scene_var
+
+            ctk.CTkLabel(self.frame_config, text="OBS Quellen-Name (Source):").pack(anchor="w", pady=(6, 0))
+            src_var = ctk.StringVar(value=get_val('source_name', ''))
+            src_combo = ctk.CTkComboBox(self.frame_config, variable=src_var, values=[src_var.get()] if src_var.get() else [""])
+            src_combo.pack(fill="x", pady=4)
+            self.widgets['source_name'] = src_var
+
+            def _fetch_obs_scenes_and_sources(*_args):
+                try:
+                    cfg_path = os.path.join(BASE_DIR, "config.yaml")
+                    obs_cfg = {'host': 'localhost', 'port': 4455, 'password': ''}
+                    if os.path.isfile(cfg_path):
+                        with open(cfg_path, "r", encoding="utf-8") as f:
+                            c = yaml.safe_load(f) or {}
+                            obs_cfg = c.get("obs", obs_cfg)
+                    from platforms.obs_controller import OBSController
+                    ctrl = OBSController(obs_cfg)
+                    ctrl.connect()
+                    if ctrl.is_connected:
+                        scenes = ["(Aktuelle Szene)"] + ctrl.get_scene_list()
+                        scene_combo.configure(values=scenes)
+                        sel_sc = scene_var.get()
+                        sources = ctrl.get_sources_for_scene(None if sel_sc == "(Aktuelle Szene)" else sel_sc)
+                        if sources:
+                            src_combo.configure(values=sources)
+                            if not src_var.get():
+                                src_var.set(sources[0])
+                        ctrl.disconnect()
+                except Exception as e:
+                    print(f"[OBS UI] Could not query live OBS sources: {e}")
+
+            scene_combo.configure(command=lambda _choice: _fetch_obs_scenes_and_sources())
+            ctk.CTkButton(
+                self.frame_config,
+                text="🔄 Szenen & Quellen live aus OBS laden",
+                fg_color="#3B82F6",
+                hover_color="#2563EB",
+                height=28,
+                command=_fetch_obs_scenes_and_sources
+            ).pack(fill="x", pady=4)
+
+            ctk.CTkLabel(self.frame_config, text="Aktion / Sichtbarkeit:").pack(anchor="w", pady=(8, 0))
+            obs_state_opts = [
+                ("on", "👁️ Aktivieren / Einblenden (ON)"),
+                ("off", "🚫 Deaktivieren / Ausblenden (OFF)"),
+                ("toggle", "⏯ Umschalten (Toggle)"),
+            ]
+            self._obs_st_to_disp = {k: v for k, v in obs_state_opts}
+            self._obs_disp_to_st = {v: k for k, v in obs_state_opts}
+            init_obs_st = get_val('state', 'on')
+            obs_st_var = ctk.StringVar(value=self._obs_st_to_disp.get(init_obs_st, obs_state_opts[0][1]))
+            ctk.CTkComboBox(self.frame_config, variable=obs_st_var, values=[v for _, v in obs_state_opts]).pack(fill="x", pady=4)
+            self.widgets['obs_state_display'] = obs_st_var
+
+            ctk.CTkLabel(self.frame_config, text="Dauer in Sekunden (0 = dauerhaft, >0 = danach automatisch zurücksetzen):").pack(anchor="w", pady=(8, 0))
+            dur_entry = ctk.CTkEntry(self.frame_config)
+            dur_entry.insert(0, get_val('duration', '0'))
+            dur_entry.pack(fill="x", pady=4)
+            self.widgets['duration'] = dur_entry
             
         elif choice == "youtube_random_short":
              ctk.CTkLabel(self.frame_config, text="No configuration needed.\nMake sure to 'Sync Shorts' in 'Accounts' tab!").pack(pady=10)
@@ -1280,6 +1411,148 @@ class SubActionDialog(ctk.CTkToplevel):
             self.widgets['queue_action_display'] = qa_var
             on_qa_change(init_qa_display)
 
+        elif choice == "global_set":
+            ctk.CTkLabel(self.frame_config, text="Variablen-Name (z.B. janloben, deaths):").pack(anchor="w")
+            existing_vars = []
+            try:
+                from core.variable_manager import VariableManager
+                vm = VariableManager(base_dir=BASE_DIR)
+                existing_vars = sorted(set(vm.persisted_global.keys()) | set(vm.session_global.keys()))
+            except Exception:
+                pass
+
+            vn_var = ctk.StringVar(value=get_val('var_name', existing_vars[0] if existing_vars else ''))
+            vn_combo = ctk.CTkComboBox(self.frame_config, variable=vn_var, values=existing_vars if existing_vars else ["janloben", "counter"])
+            vn_combo.pack(fill="x", pady=5)
+            self.widgets['var_name'] = vn_var
+
+            ctk.CTkLabel(self.frame_config, text="Operation:").pack(anchor="w", pady=(6, 0))
+            op_options = [
+                ("set", "✏️ Wert setzen (Set)"),
+                ("increment", "➕ Erhöhen (+ Increment / Add)"),
+                ("decrement", "➖ Verringern (− Decrement / Subtract)"),
+                ("multiply", "✖️ Multiplizieren (*)"),
+                ("divide", "➗ Dividieren (/)"),
+                ("append", "📎 Text anhängen (Append)"),
+                ("reset", "🔄 Auf 0 zurücksetzen (Reset)"),
+                ("delete", "🗑️ Variable löschen (Delete)"),
+            ]
+            self._gv_op_to_disp = {k: v for k, v in op_options}
+            self._gv_disp_to_op = {v: k for k, v in op_options}
+            init_op = get_val('operation', 'increment')
+            op_var = ctk.StringVar(value=self._gv_op_to_disp.get(init_op, op_options[1][1]))
+            ctk.CTkComboBox(self.frame_config, variable=op_var, values=[v for _, v in op_options]).pack(fill="x", pady=5)
+            self.widgets['gv_operation_display'] = op_var
+
+            ctk.CTkLabel(self.frame_config, text="Wert / Schrittweite (bei +/− Standard: 1, Variablen wie %input% möglich):").pack(anchor="w", pady=(6, 0))
+            val_entry = ctk.CTkEntry(self.frame_config)
+            val_entry.insert(0, get_val('value', '1'))
+            val_entry.pack(fill="x", pady=5)
+            self.widgets['value'] = val_entry
+
+            ctk.CTkLabel(self.frame_config, text="Gültigkeitsbereich (Scope):").pack(anchor="w", pady=(6, 0))
+            scope_var = ctk.StringVar(value=get_val('scope', 'global'))
+            ctk.CTkComboBox(self.frame_config, variable=scope_var, values=["global", "user"]).pack(fill="x", pady=5)
+            self.widgets['gv_scope'] = scope_var
+
+            persisted_bool = True
+            if self.initial_data and self.initial_data.get('type') == choice:
+                persisted_bool = bool(self.initial_data.get('persisted', True))
+            pers_var = ctk.BooleanVar(value=persisted_bool)
+            ctk.CTkCheckBox(
+                self.frame_config,
+                text="💾 Persistent speichern (überlebt Bot-Neustart, wie Streamer.bot)",
+                variable=pers_var
+            ).pack(anchor="w", pady=8)
+            self.widgets['gv_persisted'] = pers_var
+
+            ctk.CTkLabel(
+                self.frame_config,
+                text="💡 Tipp: Nach dieser Sub-Action kannst du die Variable direkt mit %variablenname%\noder %global.variablenname% in Chat-Nachrichten und TTS verwenden!",
+                text_color="gray70",
+                font=ctk.CTkFont(size=11),
+                justify="left"
+            ).pack(anchor="w", pady=(4, 0))
+
+        elif choice == "global_get":
+            ctk.CTkLabel(self.frame_config, text="Quell-Variablenname:").pack(anchor="w")
+            existing_vars = []
+            try:
+                from core.variable_manager import VariableManager
+                vm = VariableManager(base_dir=BASE_DIR)
+                existing_vars = sorted(set(vm.persisted_global.keys()) | set(vm.session_global.keys()))
+            except Exception:
+                pass
+            vn_var = ctk.StringVar(value=get_val('var_name', existing_vars[0] if existing_vars else ''))
+            ctk.CTkComboBox(self.frame_config, variable=vn_var, values=existing_vars if existing_vars else ["janloben"]).pack(fill="x", pady=5)
+            self.widgets['var_name'] = vn_var
+
+            ctk.CTkLabel(self.frame_config, text="Ziel-Variable in dieser Action (leer = gleicher Name):").pack(anchor="w", pady=(6, 0))
+            dest_entry = ctk.CTkEntry(self.frame_config, placeholder_text="z.B. mein_wert")
+            dest_entry.insert(0, get_val('dest_var', ''))
+            dest_entry.pack(fill="x", pady=5)
+            self.widgets['gv_dest_var'] = dest_entry
+
+            ctk.CTkLabel(self.frame_config, text="Standardwert (Fallback, falls Variable nicht existiert):").pack(anchor="w", pady=(6, 0))
+            def_entry = ctk.CTkEntry(self.frame_config)
+            def_entry.insert(0, get_val('default_value', '0'))
+            def_entry.pack(fill="x", pady=5)
+            self.widgets['gv_default_value'] = def_entry
+
+            ctk.CTkLabel(self.frame_config, text="Scope:").pack(anchor="w", pady=(6, 0))
+            scope_var = ctk.StringVar(value=get_val('scope', 'global'))
+            ctk.CTkComboBox(self.frame_config, variable=scope_var, values=["global", "user"]).pack(fill="x", pady=5)
+            self.widgets['gv_scope'] = scope_var
+
+        elif choice == "logic_if":
+            ctk.CTkLabel(self.frame_config, text="Zu prüfende Variable (Name ohne %):").pack(anchor="w")
+            existing_vars = []
+            try:
+                from core.variable_manager import VariableManager
+                vm = VariableManager(base_dir=BASE_DIR)
+                existing_vars = sorted(set(vm.persisted_global.keys()) | set(vm.session_global.keys()))
+            except Exception:
+                pass
+            vn_var = ctk.StringVar(value=get_val('var_name', existing_vars[0] if existing_vars else 'user'))
+            ctk.CTkComboBox(self.frame_config, variable=vn_var, values=existing_vars + ["user", "message", "input", "streak_count", "bits"]).pack(fill="x", pady=5)
+            self.widgets['var_name'] = vn_var
+
+            ctk.CTkLabel(self.frame_config, text="Scope:").pack(anchor="w", pady=(4, 0))
+            scope_var = ctk.StringVar(value=get_val('scope', 'global'))
+            ctk.CTkComboBox(self.frame_config, variable=scope_var, values=["global", "user", "local"]).pack(fill="x", pady=5)
+            self.widgets['gv_scope'] = scope_var
+
+            ctk.CTkLabel(self.frame_config, text="Vergleichs-Operator:").pack(anchor="w", pady=(4, 0))
+            op_var = ctk.StringVar(value=get_val('operator', '=='))
+            ctk.CTkComboBox(self.frame_config, variable=op_var, values=["==", "!=", ">", "<", ">=", "<=", "contains", "not_contains", "starts_with", "ends_with"]).pack(fill="x", pady=5)
+            self.widgets['if_operator'] = op_var
+
+            ctk.CTkLabel(self.frame_config, text="Vergleichswert:").pack(anchor="w", pady=(4, 0))
+            cmp_entry = ctk.CTkEntry(self.frame_config)
+            cmp_entry.insert(0, get_val('compare_value', '10'))
+            cmp_entry.pack(fill="x", pady=5)
+            self.widgets['if_compare_value'] = cmp_entry
+
+            ctk.CTkLabel(self.frame_config, text="Wenn WAHR (Then):").pack(anchor="w", pady=(8, 0))
+            then_do_var = ctk.StringVar(value=get_val('then_do', 'continue'))
+            ctk.CTkComboBox(self.frame_config, variable=then_do_var, values=["continue", "trigger_action", "chat", "break"]).pack(fill="x", pady=3)
+            self.widgets['if_then_do'] = then_do_var
+
+            then_target_entry = ctk.CTkEntry(self.frame_config, placeholder_text="Ziel-Action-Name oder Chat-Nachricht (für trigger_action / chat)")
+            then_target_entry.insert(0, get_val('then_target', ''))
+            then_target_entry.pack(fill="x", pady=3)
+            self.widgets['if_then_target'] = then_target_entry
+
+            ctk.CTkLabel(self.frame_config, text="Wenn FALSCH (Else):").pack(anchor="w", pady=(8, 0))
+            else_do_var = ctk.StringVar(value=get_val('else_do', 'continue'))
+            ctk.CTkComboBox(self.frame_config, variable=else_do_var, values=["continue", "trigger_action", "chat", "break"]).pack(fill="x", pady=3)
+            self.widgets['if_else_do'] = else_do_var
+
+            else_target_entry = ctk.CTkEntry(self.frame_config, placeholder_text="Ziel-Action-Name oder Chat-Nachricht (für trigger_action / chat)")
+            else_target_entry.insert(0, get_val('else_target', ''))
+            else_target_entry.pack(fill="x", pady=3)
+            self.widgets['if_else_target'] = else_target_entry
+
         elif choice == "set_volume":
             # Target
             ctk.CTkLabel(self.frame_config, text="Target:").pack(anchor="w")
@@ -1313,20 +1586,50 @@ class SubActionDialog(ctk.CTkToplevel):
             lbl_val.pack(anchor="n")
 
         elif choice == "elevenlabs_tts":
-            ctk.CTkLabel(self.frame_config, text="Text (+ Variables):").pack(anchor="w")
+            from platforms.elevenlabs_tts import get_active_voices
+            ctk.CTkLabel(self.frame_config, text="Text (+ Variablen wie %user%, %input%, %message%):").pack(anchor="w")
             entry = ctk.CTkEntry(self.frame_config)
             entry.insert(0, get_val('text'))
             entry.pack(fill="x", pady=5)
             self.widgets['text'] = entry
 
-            ctk.CTkLabel(self.frame_config, text="Voice ID:").pack(anchor="w")
-            v_entry = ctk.CTkEntry(self.frame_config)
-            v_entry.insert(0, get_val('voice_id'))
-            v_entry.pack(fill="x", pady=5)
-            self.widgets['voice_id'] = v_entry
-            
+            ctk.CTkLabel(self.frame_config, text="Stimme auswählen (Aktivierte Stimmen aus ElevenLabs-Tab):").pack(anchor="w", pady=(6, 0))
+            active_voices = get_active_voices()
+            self._el_voice_disp_to_meta = {}
+            voice_displays = []
+            initial_vid = get_val('voice_id', '').strip()
+            selected_disp = None
+
+            for av in active_voices:
+                vid = av["voice_id"]
+                vname = av["name"]
+                mid = av.get("model_id", "eleven_multilingual_v2")
+                disp = f"🎙️ {vname} ({mid})"
+                self._el_voice_disp_to_meta[disp] = av
+                voice_displays.append(disp)
+                if vid == initial_vid:
+                    selected_disp = disp
+
+            if initial_vid and not selected_disp:
+                # Preserve existing raw voice_id if not in active list
+                custom_disp = f"Manuelle ID: {initial_vid}"
+                self._el_voice_disp_to_meta[custom_disp] = {"voice_id": initial_vid, "name": initial_vid, "model_id": get_val("model_id", "eleven_multilingual_v2")}
+                voice_displays.insert(0, custom_disp)
+                selected_disp = custom_disp
+
+            if not voice_displays:
+                voice_displays = ["(Keine aktivierten Stimmen – im ElevenLabs-Tab laden!)"]
+
+            if not selected_disp:
+                selected_disp = voice_displays[0]
+
+            voice_var = ctk.StringVar(value=selected_disp)
+            voice_combo = ctk.CTkComboBox(self.frame_config, variable=voice_var, values=voice_displays)
+            voice_combo.pack(fill="x", pady=5)
+            self.widgets['el_voice_dropdown'] = voice_var
+
             add_device_selector()
-            
+
             ctk.CTkLabel(self.frame_config, text="Volume (0-100%):").pack(anchor="w", pady=(10,0))
             def update_vol_lbl(val): lbl_vol.configure(text=f"{int(val)}%")
             init_vol = float(get_val('volume', '100'))
@@ -1571,6 +1874,14 @@ class SubActionDialog(ctk.CTkToplevel):
                 res['command'] = self.widgets['command'].get()
             if 'voice_id' in self.widgets:
                 res['voice_id'] = self.widgets['voice_id'].get()
+            if 'el_voice_dropdown' in self.widgets:
+                v_disp = self.widgets['el_voice_dropdown'].get()
+                meta = getattr(self, '_el_voice_disp_to_meta', {}).get(v_disp)
+                if meta:
+                    res['voice_id'] = meta.get('voice_id', '')
+                    res['voice_name'] = meta.get('name', '')
+                elif v_disp and not v_disp.startswith("(Keine"):
+                    res['voice_id'] = v_disp.strip()
             if 'ms' in self.widgets:
                  res['ms'] = int(self.widgets['ms'].get())
             if 'file' in self.widgets:
@@ -1580,7 +1891,15 @@ class SubActionDialog(ctk.CTkToplevel):
             if 'device' in self.widgets:
                 res['device'] = self.widgets['device'].get()
             if 'scene' in self.widgets:
-                res['scene'] = self.widgets['scene'].get()
+                sc_val = self.widgets['scene'].get().strip()
+                if sc_val == "(Aktuelle Szene)":
+                    sc_val = ""
+                res['scene'] = sc_val
+            if 'source_name' in self.widgets:
+                res['source_name'] = self.widgets['source_name'].get().strip()
+            if 'obs_state_display' in self.widgets:
+                obs_disp = self.widgets['obs_state_display'].get()
+                res['state'] = getattr(self, '_obs_disp_to_st', {}).get(obs_disp, 'on')
             if 'action_name' in self.widgets:
                 res['action_name'] = self.widgets['action_name'].get()
             if 'target' in self.widgets:
@@ -1603,6 +1922,29 @@ class SubActionDialog(ctk.CTkToplevel):
                 res['queue_action'] = getattr(self, '_qa_display_to_internal', {}).get(qa_disp, 'pause')
             if 'queue_delay' in self.widgets:
                 res['queue_delay'] = float(self.widgets['queue_delay'].get() or 0.0)
+            if 'gv_operation_display' in self.widgets:
+                op_disp = self.widgets['gv_operation_display'].get()
+                res['operation'] = getattr(self, '_gv_disp_to_op', {}).get(op_disp, 'set')
+            if 'gv_scope' in self.widgets:
+                res['scope'] = self.widgets['gv_scope'].get()
+            if 'gv_persisted' in self.widgets:
+                res['persisted'] = bool(self.widgets['gv_persisted'].get())
+            if 'gv_dest_var' in self.widgets:
+                res['dest_var'] = self.widgets['gv_dest_var'].get().strip()
+            if 'gv_default_value' in self.widgets:
+                res['default_value'] = self.widgets['gv_default_value'].get()
+            if 'if_operator' in self.widgets:
+                res['operator'] = self.widgets['if_operator'].get()
+            if 'if_compare_value' in self.widgets:
+                res['compare_value'] = self.widgets['if_compare_value'].get()
+            if 'if_then_do' in self.widgets:
+                res['then_do'] = self.widgets['if_then_do'].get()
+            if 'if_then_target' in self.widgets:
+                res['then_target'] = self.widgets['if_then_target'].get().strip()
+            if 'if_else_do' in self.widgets:
+                res['else_do'] = self.widgets['if_else_do'].get()
+            if 'if_else_target' in self.widgets:
+                res['else_target'] = self.widgets['if_else_target'].get().strip()
             if 'csharp_mode' in self.widgets:
                  res['csharp_mode'] = self.widgets['csharp_mode'].get()
             if 'code' in self.widgets:
@@ -1746,6 +2088,7 @@ class TriggerDialog(ctk.CTkToplevel):
 
         if hasattr(self, 'frame_perm'): self.frame_perm.pack_forget()
         if hasattr(self, 'frame_shared_chat'): self.frame_shared_chat.pack_forget()
+        if hasattr(self, 'combo_streak'): self.combo_streak.pack_forget()
         
         # But if editing, restore value
         val = ""
@@ -1756,6 +2099,7 @@ class TriggerDialog(ctk.CTkToplevel):
                   self.ignore_shared_var.set(self.initial_data.get('ignore_shared_chat', False))
              elif internal_type == "youtube_command": val = self.initial_data.get('command', '')
              elif internal_type == "twitch_raid": val = str(self.initial_data.get('min_viewers', 0))
+             elif internal_type == "twitch_bits": val = str(self.initial_data.get('min_bits', 0))
              elif internal_type == "timer": val = str(self.initial_data.get('interval', 60))
              elif internal_type == "obs_scene": val = self.initial_data.get('scene_name', '')
              elif internal_type == "twitch_redemption": val = self.initial_data.get('reward_title', '')
@@ -1779,8 +2123,12 @@ class TriggerDialog(ctk.CTkToplevel):
             self.lbl_config.configure(text="Min. Zuschauer:")
             self.entry_config.configure(state="normal")
             if not val: self.entry_var.set("0")
-        elif internal_type == "twitch_sub":
-            self.lbl_config.configure(text="Keine Konfiguration nötig.")
+        elif internal_type == "twitch_bits":
+            self.lbl_config.configure(text="Mindest-Bits (0 = Alle Cheers):")
+            self.entry_config.configure(state="normal")
+            if not val: self.entry_var.set("0")
+        elif internal_type in ["twitch_sub", "twitch_stream_start", "twitch_stream_end", "twitch_follow"]:
+            self.lbl_config.configure(text="Keine weitere Konfiguration nötig.")
             self.entry_config.configure(state="disabled")
         elif internal_type in ["twitch_first_message", "youtube_first_message"]:
             self.lbl_config.configure(text="Spezifischer User (Optional, leer = Alle):")
@@ -1848,7 +2196,6 @@ class TriggerDialog(ctk.CTkToplevel):
                 def run():
                     async def send():
                         try:
-                            # Assuming Port 8000 as per other methods
                             async with websockets.connect(get_ws_url()) as ws:
                                 await ws.send(json.dumps({
                                     "action": "refresh_rewards",
@@ -1882,7 +2229,7 @@ class TriggerDialog(ctk.CTkToplevel):
              self.frame_perm.pack_forget()
         
         # Restore entry if not redemption (generic fallback)
-        if internal_type != "twitch_redemption":
+        if internal_type not in ("twitch_redemption", "twitch_watch_streak"):
             if self.entry_config not in self.config_frame.pack_slaves():
                  self.entry_config.pack(fill="x", padx=10, pady=5)
                  if hasattr(self, 'combo_rewards'): self.combo_rewards.pack_forget()
@@ -1910,8 +2257,12 @@ class TriggerDialog(ctk.CTkToplevel):
             data['command'] = val
         elif t_type == "twitch_raid":
             data['min_viewers'] = int(val) if val.isdigit() else 0
+        elif t_type == "twitch_bits":
+            data['min_bits'] = int(val) if val.isdigit() else 0
         elif t_type == "twitch_sub":
-             data['sub_plan'] = "1000" # Dummy or specific field if needed
+             data['sub_plan'] = "1000"
+        elif t_type in ["twitch_stream_start", "twitch_stream_end", "twitch_follow"]:
+             pass
         elif t_type in ["twitch_first_message", "youtube_first_message"]:
              data['user'] = val
         elif t_type == "twitch_watch_streak":
@@ -1930,12 +2281,13 @@ class TriggerDialog(ctk.CTkToplevel):
         elif t_type == "obs_scene":
             data['scene_name'] = val
         elif t_type == "twitch_redemption":
-             # Special case: value comes from dropdown if available
              if hasattr(self, 'reward_var'):
                  val = self.reward_var.get()
              data['reward_title'] = val
              
         # Speichere die Blacklist
+        if hasattr(self, 'blacklist_var') and self.blacklist_var.get().strip():
+            data['blacklist_users'] = self.blacklist_var.get().strip()
         self.result = data
         self.destroy()
 
@@ -2127,3 +2479,185 @@ class QueueManagerDialog(ctk.CTkToplevel):
             self.refresh_queues()
         else:
             self._send_queue_ws({"queue_name": q_name, "queue_action": "clear"})
+
+
+class GlobalVariablesDialog(ctk.CTkToplevel):
+    """
+    Streamer.bot-style Global & User Variables Viewer & Editor Dialog.
+    Allows viewing, creating, editing, incrementing, resetting, and deleting
+    persistent (disk) and session (memory) variables in real time.
+    """
+    def __init__(self, parent, action_engine=None):
+        super().__init__(parent)
+        self.title("🌐 Globale Variablen Manager (Streamer.bot Style)")
+        self.geometry("760x540")
+        self.action_engine = action_engine
+
+        from core.variable_manager import VariableManager
+        self.vm = action_engine.variable_manager if (action_engine and hasattr(action_engine, "variable_manager")) else VariableManager(base_dir=BASE_DIR)
+
+        ctk.CTkLabel(self, text="🌐 Globale & User Variablen", font=ctk.CTkFont(size=18, weight="bold")).pack(pady=(12, 2))
+        ctk.CTkLabel(
+            self,
+            text="Verwalte persistente Variablen & Counter (überleben Neustarts) sowie temporäre Session-Variablen.\nNutze sie überall mit %name%, %global.name% oder %userglobal.name%.",
+            text_color="gray70",
+            font=ctk.CTkFont(size=11)
+        ).pack(pady=(0, 8))
+
+        # Add New Variable Bar
+        add_frame = ctk.CTkFrame(self, fg_color=("gray85", "#262626"), corner_radius=8)
+        add_frame.pack(fill="x", padx=15, pady=(0, 8))
+
+        self.entry_name = ctk.CTkEntry(add_frame, placeholder_text="Variablen-Name (z.B. janloben)", width=180)
+        self.entry_name.pack(side="left", padx=6, pady=8)
+
+        self.entry_val = ctk.CTkEntry(add_frame, placeholder_text="Startwert (z.B. 0)", width=130)
+        self.entry_val.pack(side="left", padx=4, pady=8)
+
+        self.var_scope = ctk.StringVar(value="global")
+        ctk.CTkComboBox(add_frame, variable=self.var_scope, values=["global", "user"], width=85).pack(side="left", padx=4, pady=8)
+
+        self.entry_user = ctk.CTkEntry(add_frame, placeholder_text="Username (falls user)", width=125)
+        self.entry_user.pack(side="left", padx=4, pady=8)
+
+        self.var_persisted = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(add_frame, text="💾 Persistent", variable=self.var_persisted, width=90).pack(side="left", padx=4, pady=8)
+
+        ctk.CTkButton(
+            add_frame, text="+ Speichern", width=95, fg_color="#10B981", hover_color="#059669",
+            command=self.add_or_update_var
+        ).pack(side="right", padx=8, pady=8)
+
+        # Scrollable Variable List
+        self.scroll = ctk.CTkScrollableFrame(self, width=720, height=340)
+        self.scroll.pack(fill="both", expand=True, padx=15, pady=5)
+
+        # Bottom Bar
+        bot_bar = ctk.CTkFrame(self, fg_color="transparent")
+        bot_bar.pack(fill="x", padx=15, pady=(5, 12))
+
+        ctk.CTkButton(
+            bot_bar, text="🔄 counter_*.txt importieren", width=170, fg_color="#3B82F6", hover_color="#2563EB",
+            command=self.import_legacy_counters
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            bot_bar, text="🧹 Session-Variablen leeren", width=170, fg_color="#F59E0B", hover_color="#D97706",
+            command=self.clear_session_vars
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            bot_bar, text="🔄 Aktualisieren", width=120, fg_color="#6B7280", hover_color="#4B5563",
+            command=self.refresh_list
+        ).pack(side="right", padx=4)
+
+        self.refresh_list()
+
+    def _send_var_ws(self, payload_data):
+        import threading, asyncio, websockets, json
+        def _run():
+            async def _send():
+                try:
+                    async with websockets.connect(get_ws_url(), open_timeout=1.5) as ws:
+                        await ws.send(json.dumps({"event": "variable_control", "data": payload_data}))
+                except Exception:
+                    pass
+            try:
+                asyncio.run(_send())
+            except Exception:
+                pass
+        threading.Thread(target=_run, daemon=True).start()
+
+    def add_or_update_var(self):
+        name = self.entry_name.get().strip().strip("%")
+        if not name:
+            return
+        val = self.entry_val.get()
+        scope = self.var_scope.get()
+        user = self.entry_user.get().strip()
+        pers = bool(self.var_persisted.get())
+
+        self.vm.modify_var(name=name, operation="set", value=val, scope=scope, user=user, persisted=pers)
+        self._send_var_ws({"name": name, "operation": "set", "value": val, "scope": scope, "user": user, "persisted": pers})
+        self.entry_name.delete(0, "end")
+        self.entry_val.delete(0, "end")
+        self.refresh_list()
+
+    def import_legacy_counters(self):
+        self.vm.migrate_legacy_counters()
+        self.refresh_list()
+
+    def clear_session_vars(self):
+        self.vm.clear_session_variables()
+        self._send_var_ws({"operation": "clear_session"})
+        self.refresh_list()
+
+    def refresh_list(self):
+        for w in self.scroll.winfo_children():
+            w.destroy()
+
+        self.vm.load()
+        items = self.vm.get_all_variables_list()
+
+        if not items:
+            ctk.CTkLabel(
+                self.scroll,
+                text="Noch keine globalen Variablen vorhanden.\nLege oben eine neue Variable an oder nutze die Sub-Action '🌐 Globale Variable setzen'.",
+                text_color="gray60"
+            ).pack(pady=40)
+            return
+
+        for item in items:
+            name = item["name"]
+            val = item["value"]
+            vtype = item["type"]
+            scope = item["scope"]
+            user = item["user"]
+            pers = item["persisted"]
+
+            card = ctk.CTkFrame(self.scroll, fg_color=("gray90", "#2B2B2B"), border_width=1, border_color=("gray75", "#3F3F46"), corner_radius=8)
+            card.pack(fill="x", pady=4, padx=4)
+
+            left = ctk.CTkFrame(card, fg_color="transparent")
+            left.pack(side="left", padx=10, pady=8)
+
+            badge = "💾 Persistent" if pers else "⏱ Session"
+            scope_txt = f"Global (%{name}%)" if scope == "Global" else f"User [{user}] (%userglobal.{name}%)"
+            ctk.CTkLabel(left, text=f"{name}   ({vtype})", font=ctk.CTkFont(size=14, weight="bold")).pack(anchor="w")
+            ctk.CTkLabel(left, text=f"{badge}  |  {scope_txt}", text_color="gray70", font=ctk.CTkFont(size=11)).pack(anchor="w")
+
+            right = ctk.CTkFrame(card, fg_color="transparent")
+            right.pack(side="right", padx=10, pady=8)
+
+            val_var = ctk.StringVar(value=str(val))
+            ent = ctk.CTkEntry(right, textvariable=val_var, width=120)
+            ent.pack(side="left", padx=4)
+
+            def _save_val(n=name, vv=val_var, sc=scope.lower(), u=user, p=pers):
+                new_v = vv.get()
+                self.vm.modify_var(name=n, operation="set", value=new_v, scope=sc, user=u, persisted=p)
+                self._send_var_ws({"name": n, "operation": "set", "value": new_v, "scope": sc, "user": u, "persisted": p})
+                self.refresh_list()
+
+            def _inc_val(n=name, sc=scope.lower(), u=user, p=pers, step=1):
+                op = "increment" if step > 0 else "decrement"
+                self.vm.modify_var(name=n, operation=op, value=abs(step), scope=sc, user=u, persisted=p)
+                self._send_var_ws({"name": n, "operation": op, "value": abs(step), "scope": sc, "user": u, "persisted": p})
+                self.refresh_list()
+
+            def _reset_val(n=name, sc=scope.lower(), u=user, p=pers):
+                self.vm.modify_var(name=n, operation="reset", scope=sc, user=u, persisted=p)
+                self._send_var_ws({"name": n, "operation": "reset", "scope": sc, "user": u, "persisted": p})
+                self.refresh_list()
+
+            def _del_val(n=name, sc=scope.lower(), u=user, p=pers):
+                self.vm.modify_var(name=n, operation="delete", scope=sc, user=u, persisted=p)
+                self._send_var_ws({"name": n, "operation": "delete", "scope": sc, "user": u, "persisted": p})
+                self.refresh_list()
+
+            ctk.CTkButton(right, text="💾", width=32, fg_color="#10B981", hover_color="#059669", command=_save_val).pack(side="left", padx=2)
+            ctk.CTkButton(right, text="+1", width=34, fg_color="#3B82F6", hover_color="#2563EB", command=lambda n=name, sc=scope.lower(), u=user, p=pers: _inc_val(n, sc, u, p, 1)).pack(side="left", padx=2)
+            ctk.CTkButton(right, text="-1", width=34, fg_color="#6366F1", hover_color="#4F46E5", command=lambda n=name, sc=scope.lower(), u=user, p=pers: _inc_val(n, sc, u, p, -1)).pack(side="left", padx=2)
+            ctk.CTkButton(right, text="0", width=30, fg_color="#F59E0B", hover_color="#D97706", command=_reset_val).pack(side="left", padx=2)
+            ctk.CTkButton(right, text="🗑", width=32, fg_color="#EF4444", hover_color="#DC2626", command=_del_val).pack(side="left", padx=2)
+

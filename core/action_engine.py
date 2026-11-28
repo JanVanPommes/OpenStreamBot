@@ -23,6 +23,10 @@ QUEUE_STATUS_FILE = os.path.join(BASE_DIR, ".queue_status.json")
 # Logging setup
 logger = logging.getLogger("ActionEngine")
 
+from core.variable_manager import VariableManager
+from core.csharp_runner import CSharpRunner
+from core.sync_manager import SyncManager
+
 class ActionEngine:
     def __init__(self, config_file="actions.yaml", event_server=None, obs_controller=None, twitch_bot=None, youtube_bot=None, elevenlabs_tts=None):
         self.config_file = config_file
@@ -37,6 +41,7 @@ class ActionEngine:
         self.playlist_task = None
         self.current_audio_device = None # Tracks current mixer device
         self.current_playlist_sound = None # Tracks currently playing Sound object
+        self.current_sfx_sound = None
         
         self.cooldowns = {} # Map action_name -> last_run_ts
 
@@ -44,10 +49,16 @@ class ActionEngine:
         self.vol_sfx = 1.0
         self.vol_playlist = 1.0
         self.pre_duck_volume = None # For Auto-Ducking
+
+        # Cloud/NAS Sync, Global Variables & Cross-Platform C# Runner
+        self.sync_manager = SyncManager(base_dir=BASE_DIR, on_reload_needed=self._on_cloud_sync_pulled)
+        self.variable_manager = VariableManager(base_dir=BASE_DIR, on_change_callback=self.sync_manager.schedule_auto_push)
+        self.csharp_runner = CSharpRunner(base_dir=BASE_DIR)
         
         # Register Handlers
         if self.event_server:
             self.event_server.add_message_handler(self.on_ws_message)
+            self.sync_manager.start_background_sync_loop()
 
         # Action Queues (Multi-Queue Architecture)
         self.queues = {}
@@ -58,6 +69,15 @@ class ActionEngine:
         self.get_or_create_queue("Default")
 
         self.load_actions()
+
+    def _on_cloud_sync_pulled(self):
+        """Callback invoked when SyncManager pulls newer actions/variables from Cloud/NAS."""
+        try:
+            self.variable_manager.load()
+            self.load_actions()
+            print("[ActionEngine] Cloud Sync Pull applied & actions/variables reloaded.")
+        except Exception as e:
+            print(f"[ActionEngine] Error reloading after Cloud Sync Pull: {e}")
 
     def _load_persisted_queue_status(self):
         """Loads historical queue status from disk so last_action persists across restarts."""
@@ -172,6 +192,8 @@ class ActionEngine:
         with open(self.config_file, 'w') as f:
             yaml.dump(data, f)
         print("[ActionEngine] Actions saved.")
+        if hasattr(self, 'sync_manager') and self.sync_manager:
+            self.sync_manager.schedule_auto_push()
 
     async def handle_event(self, event_type, data):
         """
@@ -241,7 +263,7 @@ class ActionEngine:
                 asyncio.create_task(self.execute_action(action, full_ctx))
 
     async def on_ws_message(self, message):
-        """Handle incoming WebSocket messages from Overlay"""
+        """Handle incoming WebSocket messages from Overlay / Launcher"""
         try:
             import json
             data = json.loads(message)
@@ -252,7 +274,10 @@ class ActionEngine:
                 await self.restore_ducking()
             elif event == "reload_actions":
                 print("[ActionEngine] Reload requested via WS.")
+                self.variable_manager.load()
                 self.load_actions()
+                if hasattr(self, 'sync_manager') and self.sync_manager:
+                    self.sync_manager.schedule_auto_push()
             elif event == "set_action_state":
                 payload = data.get("data", {})
                 a_name = payload.get("action")
@@ -278,6 +303,20 @@ class ActionEngine:
                     "queue_delay": payload.get("queue_delay", 0.0),
                     "duration": payload.get("duration", 0)
                 }, {})
+            elif event == "variable_control":
+                payload = data.get("data", {})
+                op = payload.get("operation", "set")
+                if op == "clear_session":
+                    self.variable_manager.clear_session_variables()
+                else:
+                    self.variable_manager.modify_var(
+                        name=payload.get("name", ""),
+                        operation=op,
+                        value=payload.get("value", ""),
+                        scope=payload.get("scope", "global"),
+                        user=payload.get("user", ""),
+                        persisted=payload.get("persisted", True)
+                    )
             elif event == "get_queue_status" or data.get("action") == "get_queue_status":
                 if self.event_server:
                     await self.event_server.broadcast("QueueStatus", self.get_all_queues_status())
@@ -306,7 +345,11 @@ class ActionEngine:
                 mapped_type = "twitch_command"
         elif event_type == "SystemEvent":
              if data.get("type") == "raid": mapped_type = "twitch_raid"
-             elif data.get("type") == "sub": mapped_type = "twitch_sub"
+             elif data.get("type") in ("sub", "subscription"): mapped_type = "twitch_sub"
+             elif data.get("type") == "twitch_stream_start": mapped_type = "twitch_stream_start"
+             elif data.get("type") == "twitch_stream_end": mapped_type = "twitch_stream_end"
+             elif data.get("type") == "twitch_follow": mapped_type = "twitch_follow"
+             elif data.get("type") == "twitch_bits": mapped_type = "twitch_bits"
              elif data.get("type") == "twitch_first_message": mapped_type = "twitch_first_message"
              elif data.get("type") == "youtube_first_message": mapped_type = "youtube_first_message"
              elif data.get("type") == "twitch_watch_streak": mapped_type = "twitch_watch_streak"
@@ -392,9 +435,6 @@ class ActionEngine:
                     received_msg = data.get('message', '')
                     msg_parts = [p for p in received_msg.split(' ') if p] # Remove empty
                     
-                    # Check length (Trigger usually has fewer or equal parts if we handle variable args strict? 
-                    # Let's say we map 1:1 for now)
-                    
                     extracted = {}
                     match = True
                     
@@ -438,6 +478,42 @@ class ActionEngine:
                 "user": data.get('user', ''),
                 "game": data.get('game', ''),
                 "viewers": str(viewers),
+                "message": data.get('message', '')
+            }
+
+        # 2b. Twitch Stream Start / Stream End
+        elif mapped_type in ["twitch_stream_start", "twitch_stream_end"]:
+            bc = data.get('broadcaster') or data.get('user', '')
+            return True, {
+                "user": bc,
+                "broadcaster": bc,
+                "stream_type": data.get('stream_type', 'live'),
+                "message": data.get('message', '')
+            }
+
+        # 2c. Twitch New Follower
+        elif mapped_type == "twitch_follow":
+            return True, {
+                "user": data.get('user', ''),
+                "message": data.get('message', '')
+            }
+
+        # 2d. Twitch Bits / Cheer (Min Bits filter, 0 = all)
+        elif mapped_type == "twitch_bits":
+            try:
+                min_bits = int(trigger_config.get('min_bits', 0) or 0)
+            except (ValueError, TypeError):
+                min_bits = 0
+            try:
+                bits_val = int(data.get('bits', 0) or 0)
+            except (ValueError, TypeError):
+                bits_val = 0
+            if min_bits and bits_val < min_bits:
+                return False, {}
+            return True, {
+                "user": data.get('user', ''),
+                "bits": str(bits_val),
+                "user_message": data.get('user_message', ''),
                 "message": data.get('message', '')
             }
                 
@@ -788,8 +864,12 @@ class ActionEngine:
         
         # Safe copy of context for variable replacement
         ctx = context_data.copy() if context_data else {}
+        ctx.pop("_break_action", None)
         
         for idx, sa_config in enumerate(sub_actions):
+            if ctx.get("_break_action"):
+                print(f"[ActionEngine] Action '{action.get('name', 'Unknown')}' terminated early by conditional break.")
+                break
             try:
                 # If a queue_control pause/toggle/stop has duration=0 but is followed by delay + start/resume
                 # in the same action (e.g. Alert Pause), infer the countdown duration for the Dashboard UI.
@@ -935,113 +1015,35 @@ class ActionEngine:
             if self.obs:
                 await self.obs.set_scene(scene)
 
+        elif sa_type == "obs_set_source_visibility":
+            scene = self.replace_vars(str(config.get('scene', '')), ctx).strip()
+            source_name = self.replace_vars(str(config.get('source_name', '')), ctx).strip()
+            state = str(config.get('state', 'on')).lower().strip()
+            try:
+                duration = float(config.get('duration', 0) or 0)
+            except (ValueError, TypeError):
+                duration = 0.0
+
+            if self.obs and source_name:
+                res = await self.obs.set_source_visibility(scene, source_name, state)
+                if res and duration > 0:
+                    container, _item_id, old_enabled, new_enabled = res
+                    # Revert back after duration
+                    revert_state = "off" if new_enabled else "on"
+                    async def _revert_obs_source(sc=container, src=source_name, rev=revert_state, dur=duration):
+                        await asyncio.sleep(dur)
+                        await self.obs.set_source_visibility(sc, src, rev)
+                        print(f"[OBS] Timer ({dur}s) expired -> Reverted source '{src}' in '{sc}' to {rev.upper()}.")
+                    asyncio.create_task(_revert_obs_source())
+
         elif sa_type.startswith("obs_"):
             # Generic OBS delegation if possible, or specific handlers
             pass
             
-        # --- C# EXECUTION (CLI RUNNER) ---
+        # --- C# EXECUTION (CROSS-PLATFORM COMPILER & CACHED RUNNER) ---
         elif sa_type == "execute_csharp":
-             import subprocess
-             import tempfile
-             
-             path = self.replace_vars(config.get('path', ''), ctx)
-             code = self.replace_vars(config.get('code', ''), ctx)
-             mode = config.get('csharp_mode', 'File')
-             args_str = self.replace_vars(config.get('args', ''), ctx)
-             
-             cleanup_file = None
-             
-             if mode == 'Code' and code.strip():
-                 # Write to temp file
-                 try:
-                     fd, tmp_path = tempfile.mkstemp(suffix=".csx", text=True)
-                     with os.fdopen(fd, 'w') as f:
-                         f.write(code)
-                     path = tmp_path
-                     cleanup_file = path
-                     print(f"[ActionEngine] Created temp script: {path}")
-                 except Exception as e:
-                     print(f"[ActionEngine] Failed to create temp script: {e}")
-                     return
+            await self.csharp_runner.execute(config, ctx, self.replace_vars, self.variable_manager)
 
-             if not path or not os.path.exists(path):
-                 print(f"[ActionEngine] C# Error: Path not found: {path}")
-                 if cleanup_file: os.remove(cleanup_file)
-                 return
-
-             cmd = []
-             
-             # Detect Type
-             if path.endswith('.csproj'):
-                 # Project -> dotnet run
-                 cmd = ["dotnet", "run", "--project", path]
-                 # Valid args for app come after --
-                 if args_str:
-                     cmd.append("--")
-                     cmd.extend(args_str.split(' '))
-                     
-             elif path.endswith('.csx'):
-                 # Script -> dotnet script
-                 cmd = ["dotnet", "script", path]
-                 if args_str:
-                     cmd.append("--")
-                     cmd.extend(args_str.split(' '))
-                     
-             else:
-                 # Raw Executable or Unknown -> Try direct execution
-                 cmd = [path]
-                 if args_str:
-                     cmd.extend(args_str.split(' '))
-            
-             print(f"[ActionEngine] Executing C#: {' '.join(cmd)}")
-             
-             try:
-                 # Check for dotnet tools in PATH
-                 env = os.environ.copy()
-                 # Add default dotnet global tools path for Linux/Mac
-                 dotnet_tools = os.path.expanduser("~/.dotnet/tools")
-                 if dotnet_tools not in env.get("PATH", ""):
-                     env["PATH"] = f"{env.get('PATH', '')}:{dotnet_tools}"
-
-                 # Run async to not block bot? 
-                 # subprocess.run is blocking. create_subprocess_exec is async.
-                 proc = await asyncio.create_subprocess_exec(
-                     *cmd,
-                     stdout=asyncio.subprocess.PIPE,
-                     stderr=asyncio.subprocess.PIPE,
-                     env=env
-                 )
-                 
-                 stdout, stderr = await proc.communicate()
-                 
-                 if stdout:
-                     decoded = stdout.decode().strip()
-                     print(f"[C# Output] {decoded}")
-                     # Parse for "SetVar: key=value"
-                     for line in decoded.split('\n'):
-                         if line.startswith("SetVar:"):
-                             try:
-                                 # Format: SetVar: key=value
-                                 parts = line.split(':', 1)[1].split('=', 1)
-                                 if len(parts) == 2:
-                                     key = parts[0].strip()
-                                     val = parts[1].strip()
-                                     ctx[key] = val
-                                     print(f"[ActionEngine] Captured Variable: {key}={val}")
-                             except Exception as e:
-                                 print(f"[ActionEngine] Parse Error: {e}")
-                 if stderr:
-                     print(f"[C# Error] {stderr.decode().strip()}")
-                     
-             except FileNotFoundError:
-                 print(f"[ActionEngine] C# Error: Command not found (dotnet installed?).")
-             except Exception as e:
-                 print(f"[ActionEngine] C# Execution Failed: {e}")
-             finally:
-                 if cleanup_file and os.path.exists(cleanup_file):
-                     try:
-                         os.remove(cleanup_file)
-                     except: pass
         # --- MEDIA ---
         elif sa_type == "play_sound":
             file_path = self.replace_vars(config.get('file', ''), ctx)
@@ -1061,13 +1063,14 @@ class ActionEngine:
             if self.elevenlabs:
                 text = self.replace_vars(config.get('text', ''), ctx)
                 voice_id = self.replace_vars(config.get('voice_id', ''), ctx)
+                model_id = config.get('model_id') or None
                 device = config.get('device', None)
                 base_vol = float(config.get('volume', 100)) / 100.0
                 
                 final_vol = self.vol_sfx * base_vol
                 
-                print(f"[ActionEngine] Generating TTS for: {text}")
-                path = await self.elevenlabs.generate_tts(text, voice_id)
+                print(f"[ActionEngine] Generating TTS for: {text} (Voice: {voice_id})")
+                path = await self.elevenlabs.generate_tts(text, voice_id, model_id=model_id)
                 
                 if path and os.path.exists(path):
                      # Getting duration and playing
@@ -1315,6 +1318,90 @@ class ActionEngine:
                     self.set_queue_config(q_name, delay=delay_val)
                     print(f"[ActionEngine] Queue '{q_name}' delay set to {delay_val}s.")
 
+        # --- GLOBAL VARIABLES (STREAMER.BOT STYLE) ---
+        elif sa_type == "global_set":
+            var_name = self.replace_vars(str(config.get('var_name', '')), ctx).strip()
+            if not var_name:
+                print("[ActionEngine] global_set skipped: no variable name configured.")
+                return
+            operation = str(config.get('operation', 'set')).lower().strip()
+            raw_val = self.replace_vars(str(config.get('value', '')), ctx)
+            scope = str(config.get('scope', 'global')).lower().strip()
+            target_user = self.replace_vars(str(config.get('target_user', '') or ctx.get('user', '')), ctx).strip()
+            persisted = bool(config.get('persisted', True))
+
+            new_val = self.variable_manager.modify_var(
+                name=var_name,
+                operation=operation,
+                value=raw_val,
+                scope=scope,
+                user=target_user,
+                persisted=persisted
+            )
+            ctx[var_name] = new_val
+            dest_var = self.replace_vars(str(config.get('dest_var', '')), ctx).strip()
+            if dest_var:
+                ctx[dest_var] = new_val
+            print(f"[ActionEngine] GlobalVar ({scope}, persisted={persisted}): {var_name} [{operation}] -> {new_val}")
+
+        elif sa_type == "global_get":
+            var_name = self.replace_vars(str(config.get('var_name', '')), ctx).strip()
+            if not var_name:
+                return
+            dest_var = self.replace_vars(str(config.get('dest_var', '')), ctx).strip() or var_name
+            default_val = self.replace_vars(str(config.get('default_value', '')), ctx)
+            scope = str(config.get('scope', 'global')).lower().strip()
+            target_user = self.replace_vars(str(config.get('target_user', '') or ctx.get('user', '')), ctx).strip()
+            persisted_cfg = config.get('persisted', None)
+            if isinstance(persisted_cfg, str):
+                if persisted_cfg.lower() == "true":
+                    persisted_cfg = True
+                elif persisted_cfg.lower() == "false":
+                    persisted_cfg = False
+                else:
+                    persisted_cfg = None
+
+            val = self.variable_manager.get_var(
+                name=var_name,
+                default=default_val,
+                scope=scope,
+                user=target_user,
+                persisted=persisted_cfg
+            )
+            ctx[dest_var] = val
+            print(f"[ActionEngine] Read GlobalVar '{var_name}' ({scope}) into %{dest_var}% = {val}")
+
+        elif sa_type == "logic_if":
+            var_name = self.replace_vars(str(config.get('var_name', '')), ctx).strip()
+            scope = str(config.get('scope', 'global')).lower().strip()
+            operator = str(config.get('operator', '==')).strip()
+            compare_val = self.replace_vars(str(config.get('compare_value', '')), ctx)
+            target_user = self.replace_vars(str(config.get('target_user', '') or ctx.get('user', '')), ctx).strip()
+
+            if scope == "local":
+                left_val = ctx.get(var_name, "")
+            elif scope == "user":
+                left_val = self.variable_manager.get_var(var_name, default=ctx.get(var_name, ""), scope="user", user=target_user)
+            else:
+                left_val = self.variable_manager.get_var(var_name, default=ctx.get(var_name, ""), scope="global")
+
+            matched = self.variable_manager.evaluate_condition(left_val, operator, compare_val)
+            print(f"[ActionEngine] Condition If ({var_name} [{left_val}] {operator} [{compare_val}]) -> {matched}")
+
+            branch_action = str(config.get('then_do' if matched else 'else_do', 'continue')).lower().strip()
+            branch_target = self.replace_vars(str(config.get('then_target' if matched else 'else_target', '')), ctx).strip()
+
+            if branch_action == "break":
+                ctx["_break_action"] = True
+            elif branch_action == "trigger_action" and branch_target:
+                found = next((a for a in self.actions if a.get('name') == branch_target), None)
+                if found:
+                    asyncio.create_task(self.execute_action(found, ctx.copy()))
+                else:
+                    print(f"[ActionEngine] logic_if target action '{branch_target}' not found.")
+            elif branch_action == "chat" and branch_target:
+                await self.execute_sub_action({"type": "twitch_chat", "message": branch_target}, ctx)
+
         # --- VOLUME CONTROL ---
         elif sa_type == "set_volume":
             target = config.get('target', 'sfx') # sfx or playlist
@@ -1391,7 +1478,10 @@ class ActionEngine:
             return 0
 
     def _ensure_audio_device(self, device_name):
-        """Initializes mixer with specific device if changed."""
+        """Initializes mixer with specific device if changed (with cross-OS Cloud Sync device mapping)."""
+        if hasattr(self, 'sync_manager') and self.sync_manager and device_name:
+            device_name = self.sync_manager.map_audio_device(device_name)
+
         if device_name is None:
             if not sa.get_init():
                 try:
@@ -1420,7 +1510,9 @@ class ActionEngine:
 
     def replace_vars(self, text, ctx):
         if not isinstance(text, str): return text
-        for k, v in ctx.items():
+        if hasattr(self, 'variable_manager') and self.variable_manager:
+            return self.variable_manager.replace_in_text(text, ctx)
+        for k, v in (ctx or {}).items():
             text = text.replace(f"%{k}%", str(v))
         return text
 

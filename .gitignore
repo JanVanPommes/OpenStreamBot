@@ -47,7 +47,15 @@ shorts_cache.json
 counter_*.txt
 .group_state.json
 available_rewards.json
+shorts_available.json
 shorts_history.json
 start_bot.sh
 .queue_status.json*
 *.osbbackup
+.csharp_cache/
+variables.json*
+sync_settings.json
+elevenlabs_voices.json
+assets/reward_icons/
+assets/media/
+
