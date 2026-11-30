@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.7] - 2026-11-30 (Unstable)
+### Added
+- **Standalone Raw Chat Output (`interface/raw_chat.html`)**:
+  - Added a dedicated, header- and footer-free raw chat page (`http://localhost:8000/interface/raw_chat.html`) alongside the existing Web Dashboard (`interface/dashboard.html`), displaying both Twitch and YouTube chats (including emotes, badges, user colors, Shared Chat channel logos, `FIRST` badges, and system events).
+  - Supports optional `?bg=transparent` for transparent OBS Browser Source overlays and `?fontSize=<px>` for per-source font size overrides.
+- **Bot-Controlled Raw Chat Font Size with Live Updates (`launcher.py`, `main.py`, `interface/app.js`)**:
+  - Added a **💬 Roh-Chat Ausgabe (ohne Kopf-/Fußzeile)** card in the Launcher **Configuration** tab with a **Font Size slider (10–60 px)** persisted under `raw_chat.font_size` in `config.yaml`, plus copyable URL and 1-click open controls.
+  - Added an **Open Roh-Chat** button directly next to **Open Web Dashboard** in the Launcher **Control Center**.
+  - Added WebSocket `RawChatSettings` synchronization (`get_raw_chat_settings`) and a live `config.yaml` watcher in `main.py` so font size changes apply immediately in all open Raw Chat windows and OBS Browser Sources without reloading or restarting the bot.
+
 ## [0.6.6] - 2026-11-28 (Unstable)
 ### Added
 - **Multi-Instance Cloud & Private NAS Auto-Sync (`core/sync_manager.py`)**:

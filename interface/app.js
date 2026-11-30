@@ -2,15 +2,38 @@
 let ws;
 let badgeMap = {}; // Speichert alle Badges: id -> version -> url
 
+const isRawChat = document.body && document.body.dataset.mode === 'raw';
+const urlParams = new URLSearchParams(window.location.search);
+const urlFontSizeOverride = urlParams.get('fontSize');
+
 const chatContainer = document.getElementById('chat-container');
 const statusDot = document.getElementById('status');
 const connectionPanel = document.getElementById('connection-panel');
+const fontSlider = document.getElementById('font-slider');
+const fontVal = document.getElementById('font-val');
+
+// Optionaler transparenter Hintergrund im Roh-Chat (?bg=transparent)
+if (isRawChat && urlParams.get('bg') === 'transparent') {
+    document.documentElement.style.setProperty('--bg-color', 'transparent');
+    document.documentElement.style.setProperty('--chat-bg', 'transparent');
+}
 
 // --- EINSTELLUNGEN LADEN ---
-const savedFontSize = localStorage.getItem('chatFontSize') || 14;
-document.documentElement.style.setProperty('--font-size', savedFontSize + 'px');
-document.getElementById('font-slider').value = savedFontSize;
-document.getElementById('font-val').innerText = savedFontSize + 'px';
+function applyFontSize(size) {
+    const parsed = parseInt(size, 10);
+    if (!Number.isFinite(parsed) || parsed < 8 || parsed > 100) return;
+    document.documentElement.style.setProperty('--font-size', parsed + 'px');
+    if (fontSlider) fontSlider.value = parsed;
+    if (fontVal) fontVal.innerText = parsed + 'px';
+}
+
+if (isRawChat) {
+    // Im Roh-Chat steuert der Bot die Schriftgröße (optional per ?fontSize= überschreibbar)
+    applyFontSize(urlFontSizeOverride || 14);
+} else {
+    const savedFontSize = localStorage.getItem('chatFontSize') || 14;
+    applyFontSize(savedFontSize);
+}
 
 let reconnectTimer = null;
 
@@ -31,23 +54,32 @@ function connect() {
     }
 
     const host = window.location.hostname || "localhost";
-    ws = new WebSocket(`ws://${host}:8080`);
+    const wsPort = urlParams.get('wsPort') || "8080";
+    ws = new WebSocket(`ws://${host}:${wsPort}`);
 
     ws.onopen = () => {
         console.log("Verbunden mit PommesBot");
-        statusDot.classList.add('connected');
-        connectionPanel.style.display = 'none'; // Button ausblenden
-        addSystemMessage("Verbindung hergestellt.");
+        if (statusDot) statusDot.classList.add('connected');
+        if (connectionPanel) connectionPanel.style.display = 'none'; // Button ausblenden
+        if (!isRawChat) {
+            addSystemMessage("Verbindung hergestellt.");
+        }
 
-        // Badges & Queue-Status anfordern
+        // Badges, Queue-Status & Roh-Chat Einstellungen anfordern
         ws.send(JSON.stringify({ action: "get_badges" }));
-        ws.send(JSON.stringify({ event: "get_queue_status" }));
+        if (isRawChat) {
+            ws.send(JSON.stringify({ action: "get_raw_chat_settings" }));
+        } else {
+            ws.send(JSON.stringify({ event: "get_queue_status" }));
+        }
     };
 
     ws.onclose = () => {
-        statusDot.classList.remove('connected');
-        connectionPanel.style.display = 'block';
-        addSystemMessage("Verbindung getrennt. Reconnect in 3s...");
+        if (statusDot) statusDot.classList.remove('connected');
+        if (connectionPanel) connectionPanel.style.display = 'block';
+        if (!isRawChat) {
+            addSystemMessage("Verbindung getrennt. Reconnect in 3s...");
+        }
         if (!reconnectTimer) {
             reconnectTimer = setTimeout(connect, 3000);
         }
@@ -62,12 +94,16 @@ function connect() {
         const data = JSON.parse(event.data);
 
         // Hide panel if connected
-        if (ws.readyState === WebSocket.OPEN) connectionPanel.style.display = 'none';
+        if (ws.readyState === WebSocket.OPEN && connectionPanel) connectionPanel.style.display = 'none';
 
         if (data.event === "ChatMessage") {
             addChatMessage(data.data);
+        } else if (data.event === "RawChatSettings") {
+            if (isRawChat && !urlFontSizeOverride && data.data && data.data.font_size !== undefined) {
+                applyFontSize(data.data.font_size);
+            }
         } else if (data.event === "BotStatus") {
-            addSystemMessage(`Status: ${data.data.status}`);
+            if (!isRawChat) addSystemMessage(`Status: ${data.data.status}`);
         } else if (data.event === "QueueStatus") {
             updateQueueStatusBadge(data.data);
         } else if (data.event === "SystemEvent") {
@@ -79,7 +115,7 @@ function connect() {
             badgeMap = data.data;
             console.log("Badges received:", badgeMap);
         } else if (data.event === "Error") {
-            addSystemMessage(`❌ FEHLER: ${data.data.message}`);
+            if (!isRawChat) addSystemMessage(`❌ FEHLER: ${data.data.message}`);
         }
     };
 }
@@ -232,27 +268,32 @@ function scrollToBottom() {
 
 // --- SETTINGS UI LOGIC ---
 function toggleSettings() {
-    document.getElementById('settings-panel').classList.toggle('open');
+    const panel = document.getElementById('settings-panel');
+    if (panel) panel.classList.toggle('open');
 }
 
-// Schriftgröße ändern & speichern
-document.getElementById('font-slider').addEventListener('input', (e) => {
-    const size = e.target.value;
-    document.documentElement.style.setProperty('--font-size', size + 'px');
-    document.getElementById('font-val').innerText = size + 'px';
-    localStorage.setItem('chatFontSize', size);
-});
+// Schriftgröße ändern & speichern (nur im Dashboard)
+if (fontSlider) {
+    fontSlider.addEventListener('input', (e) => {
+        const size = e.target.value;
+        applyFontSize(size);
+        localStorage.setItem('chatFontSize', size);
+    });
+}
 
 // --- CHAT SENDING ---
 const chatInput = document.getElementById('chat-input');
 
-chatInput.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') {
-        sendMessage();
-    }
-});
+if (chatInput) {
+    chatInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') {
+            sendMessage();
+        }
+    });
+}
 
 function sendMessage() {
+    if (!chatInput) return;
     const text = chatInput.value.trim();
     if (!text) return;
 

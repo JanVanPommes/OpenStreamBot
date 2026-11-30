@@ -71,6 +71,7 @@ class SimpleWebServer(threading.Thread):
             with ReusableTCPServer(("", self.port), Handler) as httpd:
                 self.httpd = httpd
                 print(f"[System] Web Server läuft ({root_dir}): http://localhost:{self.port}/interface/dashboard.html")
+                print(f"[System] Roh-Chat URL: http://localhost:{self.port}/interface/raw_chat.html")
                 httpd.serve_forever()
         except OSError as e:
             print(f"[System] Fehler: Port {self.port} ist belegt. Web Server konnte nicht starten.")

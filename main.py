@@ -17,16 +17,34 @@ else:
 
 BOT_STATUS_FILE = os.path.join(BASE_DIR, ".bot_status")
 
-def load_config():
+def get_config_path():
     config_path = os.path.join(BASE_DIR, "config.yaml")
     if not os.path.exists(config_path):
         config_path = "config.yaml"
+    return config_path
+
+def load_config():
+    config_path = get_config_path()
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f)
     except FileNotFoundError:
         print("FEHLER: config.yaml nicht gefunden! Bitte erstellen.")
         sys.exit(1)
+
+def read_raw_chat_font_size(default=14):
+    try:
+        config_path = get_config_path()
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            raw_cfg = data.get("raw_chat", {}) if isinstance(data, dict) else {}
+            if isinstance(raw_cfg, dict) and "font_size" in raw_cfg:
+                val = int(raw_cfg["font_size"])
+                return max(8, min(100, val))
+    except Exception:
+        pass
+    return default
 
 def setup_logging():
     import shutil
@@ -264,8 +282,41 @@ async def main():
                     obs_ctrl.connect()
             await asyncio.sleep(5)
 
+    # Raw Chat Settings (WS Handler + Live Config Watcher)
+    async def on_raw_chat_ws_message(raw_data):
+        import json
+        try:
+            data = json.loads(raw_data)
+            if data.get("action") == "get_raw_chat_settings":
+                await ws_server.broadcast("RawChatSettings", {"font_size": read_raw_chat_font_size()})
+        except Exception:
+            pass
+
+    ws_server.add_message_handler(on_raw_chat_ws_message)
+
+    async def raw_chat_settings_watcher():
+        last_mtime = None
+        last_font_size = read_raw_chat_font_size()
+        while True:
+            try:
+                config_path = get_config_path()
+                if os.path.exists(config_path):
+                    mtime = os.path.getmtime(config_path)
+                    if last_mtime is None:
+                        last_mtime = mtime
+                    elif mtime != last_mtime:
+                        last_mtime = mtime
+                        new_font_size = read_raw_chat_font_size()
+                        if new_font_size != last_font_size:
+                            last_font_size = new_font_size
+                            await ws_server.broadcast("RawChatSettings", {"font_size": new_font_size})
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+
     tasks.append(asyncio.create_task(status_reporter()))
     tasks.append(asyncio.create_task(obs_reconnector()))
+    tasks.append(asyncio.create_task(raw_chat_settings_watcher()))
     print("--- OpenStreamBot läuft (STRG+C zum Beenden) ---")
     
     try:

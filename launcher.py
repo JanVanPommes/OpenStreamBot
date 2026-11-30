@@ -110,7 +110,8 @@ ctk.set_default_color_theme("blue")
 CONFIG_FILE = "config.yaml"
 # Nutze nun den internen Webserver statt Datei-Pfad
 DASHBOARD_URL = "http://localhost:8000/interface/dashboard.html"
-VERSION = "0.6.6"
+RAW_CHAT_URL = "http://localhost:8000/interface/raw_chat.html"
+VERSION = "0.6.7"
 
 def bind_universal_scroll(scrollable_frame):
     """Recursively binds mouse wheel scroll events to a CTkScrollableFrame,
@@ -379,14 +380,17 @@ StartupNotify=true
         self.btn_frame.grid(row=1, column=0, padx=20, pady=10, sticky="ew")
 
         self.start_btn = ctk.CTkButton(self.btn_frame, text="Start Bot", height=32, font=ctk.CTkFont(weight="bold"), command=self.toggle_bot, fg_color="#10B981", hover_color="#059669")
-        self.start_btn.pack(side="left", padx=20, pady=20, expand=True)
+        self.start_btn.pack(side="left", padx=10, pady=20, expand=True)
 
         self.open_web_btn = ctk.CTkButton(self.btn_frame, text="Open Web Dashboard", height=32, font=ctk.CTkFont(weight="bold"), command=self.open_web_dashboard, fg_color="#3B82F6", hover_color="#2563EB")
-        self.open_web_btn.pack(side="left", padx=20, pady=20, expand=True)
+        self.open_web_btn.pack(side="left", padx=10, pady=20, expand=True)
+
+        self.open_raw_chat_btn = ctk.CTkButton(self.btn_frame, text="Open Roh-Chat", height=32, font=ctk.CTkFont(weight="bold"), command=self.open_raw_chat, fg_color="#8B5CF6", hover_color="#7C3AED")
+        self.open_raw_chat_btn.pack(side="left", padx=10, pady=20, expand=True)
 
         # YouTube Stream Control
         self.yt_connect_btn = ctk.CTkButton(self.btn_frame, text="Connect YouTube Stream", height=32, font=ctk.CTkFont(weight="bold"), command=self.connect_youtube_stream, fg_color="#EF4444", hover_color="#DC2626")
-        self.yt_connect_btn.pack(side="left", padx=20, pady=20, expand=True)
+        self.yt_connect_btn.pack(side="left", padx=10, pady=20, expand=True)
         self.yt_connect_btn.configure(state="disabled")
 
         # Action Queue Overview Card (Above Live Log)
@@ -623,6 +627,8 @@ StartupNotify=true
             "vol_sfx": ctk.StringVar(value="1.0"),
             "vol_playlist": ctk.StringVar(value="0.5"),
 
+            "raw_chat_font_size": ctk.IntVar(value=14),
+
             "update_channel": ctk.StringVar(value="both"),
         }
 
@@ -659,6 +665,42 @@ StartupNotify=true
             ("Playlist Lautstärke (0.0-1.0):", self.cfg_vars["vol_playlist"], "0.5"),
         ])
 
+        # Card 5.5: Roh-Chat Ausgabe (ohne Kopf-/Fußzeile)
+        card_raw_chat = self._create_card_frame(self.settings_scroll, "💬 Roh-Chat Ausgabe (ohne Kopf-/Fußzeile)")
+        ctk.CTkLabel(
+            card_raw_chat,
+            text="Reine Chat-Ansicht (Twitch + YouTube) ohne Kopf- und Fußzeile – z. B. für OBS Browser-Quellen oder ein separates Fenster.\n"
+                 "Änderungen an der Schriftgröße werden nach dem Speichern live übernommen. (Tipp: ?bg=transparent für transparenten Hintergrund)",
+            text_color="gray70",
+            justify="left",
+            font=ctk.CTkFont(size=12)
+        ).pack(anchor="w", padx=15, pady=(2, 8))
+
+        row_rc_font = ctk.CTkFrame(card_raw_chat, fg_color="transparent")
+        row_rc_font.pack(fill="x", padx=15, pady=4)
+        ctk.CTkLabel(row_rc_font, text="Schriftgröße:", width=160, anchor="w").pack(side="left")
+        self.raw_chat_font_slider = ctk.CTkSlider(
+            row_rc_font,
+            from_=10,
+            to=60,
+            number_of_steps=50,
+            command=self._on_raw_chat_font_changed
+        )
+        self.raw_chat_font_slider.set(14)
+        self.raw_chat_font_slider.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.lbl_raw_chat_font_val = ctk.CTkLabel(row_rc_font, text="14 px", width=55, anchor="e", font=ctk.CTkFont(weight="bold"))
+        self.lbl_raw_chat_font_val.pack(side="left")
+
+        row_rc_url = ctk.CTkFrame(card_raw_chat, fg_color="transparent")
+        row_rc_url.pack(fill="x", padx=15, pady=(4, 12))
+        ctk.CTkLabel(row_rc_url, text="Roh-Chat URL:", width=160, anchor="w").pack(side="left")
+        self.ent_raw_chat_url = ctk.CTkEntry(row_rc_url)
+        self.ent_raw_chat_url.insert(0, RAW_CHAT_URL)
+        self.ent_raw_chat_url.configure(state="readonly")
+        self.ent_raw_chat_url.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkButton(row_rc_url, text="Copy", width=60, command=self.copy_raw_chat_url).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(row_rc_url, text="Öffnen", width=70, fg_color="#8B5CF6", hover_color="#7C3AED", command=self.open_raw_chat).pack(side="left")
+
         # Card 6: Updates & Release-Kanal
         card_updates = self._create_card_frame(self.settings_scroll, "🔄 Updates & Release-Kanal")
         ctk.CTkLabel(
@@ -692,6 +734,12 @@ StartupNotify=true
 
         self.load_config_to_ui()
         bind_universal_scroll(self.settings_scroll)
+
+    def _on_raw_chat_font_changed(self, value):
+        size = int(round(float(value)))
+        self.cfg_vars["raw_chat_font_size"].set(size)
+        if hasattr(self, "lbl_raw_chat_font_val"):
+            self.lbl_raw_chat_font_val.configure(text=f"{size} px")
 
     def _on_update_channel_segment_changed(self, value):
         val_map = {"Beide": "both", "Stable": "stable", "Unstable": "unstable"}
@@ -1776,6 +1824,17 @@ StartupNotify=true
         self.cfg_vars["vol_sfx"].set(str(vol.get("sfx", 1.0)))
         self.cfg_vars["vol_playlist"].set(str(vol.get("playlist", 0.5)))
 
+        raw_chat = cfg.get("raw_chat", {}) if isinstance(cfg.get("raw_chat"), dict) else {}
+        try:
+            rc_fs = max(10, min(60, int(raw_chat.get("font_size", 14))))
+        except Exception:
+            rc_fs = 14
+        self.cfg_vars["raw_chat_font_size"].set(rc_fs)
+        if hasattr(self, "raw_chat_font_slider"):
+            self.raw_chat_font_slider.set(rc_fs)
+        if hasattr(self, "lbl_raw_chat_font_val"):
+            self.lbl_raw_chat_font_val.configure(text=f"{rc_fs} px")
+
         sys_cfg = cfg.get("system", {})
         ch = str(sys_cfg.get("update_channel", cfg.get("update_channel", "both"))).strip().lower()
         if ch not in ["both", "stable", "unstable"]:
@@ -1826,6 +1885,10 @@ StartupNotify=true
         except: cfg["audio"]["sfx"] = 1.0
         try: cfg["audio"]["playlist"] = float(self.cfg_vars["vol_playlist"].get().strip() or 0.5)
         except: cfg["audio"]["playlist"] = 0.5
+
+        if "raw_chat" not in cfg or not isinstance(cfg["raw_chat"], dict): cfg["raw_chat"] = {}
+        try: cfg["raw_chat"]["font_size"] = max(10, min(60, int(self.cfg_vars["raw_chat_font_size"].get())))
+        except: cfg["raw_chat"]["font_size"] = 14
 
         if "system" not in cfg or not isinstance(cfg["system"], dict): cfg["system"] = {}
         cfg["system"]["update_channel"] = self.cfg_vars["update_channel"].get().strip().lower() or "both"
@@ -2042,6 +2105,16 @@ StartupNotify=true
             messagebox.showinfo("Web Dashboard", "Hinweis: Der Bot ist aktuell offline.\nBitte starte den Bot über den Button 'Start Bot', damit der lokale Webserver aktiv ist und das Web Dashboard geladen werden kann.")
         # Open URL directly
         webbrowser.open(DASHBOARD_URL)
+
+    def open_raw_chat(self):
+        if self.bot_process is None:
+            messagebox.showinfo("Roh-Chat", "Hinweis: Der Bot ist aktuell offline.\nBitte starte den Bot über den Button 'Start Bot', damit der lokale Webserver aktiv ist und der Roh-Chat geladen werden kann.")
+        webbrowser.open(RAW_CHAT_URL)
+
+    def copy_raw_chat_url(self):
+        self.clipboard_clear()
+        self.clipboard_append(RAW_CHAT_URL)
+        messagebox.showinfo("Kopiert", "Roh-Chat URL wurde in die Zwischenablage kopiert!")
 
     def status_monitor(self):
         """Monitors .bot_status file to update UI indicators safely across all platforms."""

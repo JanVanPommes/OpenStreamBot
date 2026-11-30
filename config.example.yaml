@@ -24,6 +24,9 @@ elevenlabs:
   api_key: ""
   max_chars: 200
 
+raw_chat:
+  font_size: 14
+
 system:
   update_channel: both  # Options: stable, unstable, both
 
