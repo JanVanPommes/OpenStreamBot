@@ -29,18 +29,22 @@ class EventServer:
         """Sendet Daten an alle verbundenen Clients (OBS/Browser)"""
         payload = json.dumps({"event": event_type, "data": data})
         
-        # 1. Internal Listeners (Action Engine)
+        # 1. Internal Listeners (Action Engine) - fire immediately, never blocked by WS clients
         for listener in self.internal_listeners:
-             # Fire and forget (or await if async)
-             # Let's assume listeners are async for now or we wrap them
              if asyncio.iscoroutinefunction(listener):
                  asyncio.create_task(listener(event_type, data))
              else:
                  listener(event_type, data)
 
-        # 2. WebSocket Clients
+        # 2. WebSocket Clients (with timeout so a stalled OBS browser source never blocks chat/events)
         if self.clients:
-            await asyncio.gather(*[client.send(payload) for client in self.clients], return_exceptions=True)
+            clients_snapshot = list(self.clients)
+            async def _safe_send(client):
+                try:
+                    await asyncio.wait_for(client.send(payload), timeout=2.0)
+                except Exception:
+                    self.clients.discard(client)
+            await asyncio.gather(*[_safe_send(c) for c in clients_snapshot], return_exceptions=True)
 
     async def handler(self, websocket): # 'path' Argument entfernt für neuere websockets versionen
         await self.register(websocket)

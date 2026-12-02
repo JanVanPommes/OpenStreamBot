@@ -791,6 +791,10 @@ class SyncManager:
                     "sync_manifest.json",
                     json.dumps(manifest_obj, indent=2, ensure_ascii=False).encode("utf-8")
                 )
+                # Persist revision immediately so a Phase-2 error or slow upload never triggers a self-pull
+                self.settings["last_synced_revision"] = new_rev
+                self.settings["last_synced_at"] = time.time()
+                self.save_settings()
 
             # Checkpoint manifest immediately after Phase 1
             _save_manifest()
@@ -881,7 +885,7 @@ class SyncManager:
         return raw
 
     def check_and_pull_if_newer(self):
-        """Checks remote sync_manifest.json and pulls only if a newer revision exists."""
+        """Checks remote sync_manifest.json and pulls only if a newer revision exists from another instance."""
         try:
             backend = self._get_backend()
             raw_rem = backend.read_bytes("sync_manifest.json")
@@ -891,6 +895,14 @@ class SyncManager:
             rem_rev = int(remote_manifest.get("revision", 0) or 0)
             loc_rev = int(self.settings.get("last_synced_revision", 0) or 0)
             if rem_rev > loc_rev:
+                updated_by = str(remote_manifest.get("updated_by", "") or "").strip()
+                my_instance = str(self.settings.get("instance_name", "") or "").strip()
+                if updated_by and my_instance and updated_by == my_instance:
+                    # Never auto-pull our own machine's push back onto itself (e.g. after a Phase-2 upload error)
+                    print(f"[CloudSync] Überspringe Auto-Pull für eigene Revision #{rem_rev} ({updated_by}).")
+                    self.settings["last_synced_revision"] = rem_rev
+                    self.save_settings()
+                    return False, "Eigene Revision übersprungen."
                 print(f"[CloudSync] Neuere Cloud-Revision gefunden (Remote #{rem_rev} > Lokal #{loc_rev}). Starte Auto-Pull...")
                 return self.pull_sync(remote_manifest=remote_manifest)
             return False, "Bereits auf dem neuesten Stand."
@@ -987,13 +999,32 @@ class SyncManager:
                     raw = _xor_decrypt(raw, passphrase)
 
                 if fname == "actions.yaml":
+                    # Collect existing valid local paths by basename so we never overwrite a working local folder/file
+                    # with a non-existent assets/media/... path if media sync was incomplete or disabled.
+                    existing_local_by_name = {}
+                    if os.path.isfile(local_target):
+                        try:
+                            with open(local_target, "r", encoding="utf-8") as lf:
+                                old_act = yaml.safe_load(lf) or {}
+                            for _, _, old_val in _find_path_entries(old_act):
+                                if old_val and os.path.exists(old_val):
+                                    bname = os.path.basename(old_val.rstrip("/\\"))
+                                    if bname:
+                                        existing_local_by_name[bname] = old_val
+                        except Exception:
+                            pass
+
                     # Rewrite portable assets/media/... paths (including playlist folders!) to local OS paths
                     act_data = yaml.safe_load(raw.decode("utf-8")) or {}
                     for container, key, val in _find_path_entries(act_data):
                         val_slash = val.replace("\\", "/")
                         if val_slash.startswith("assets/"):
                             local_p = os.path.abspath(os.path.join(self.base_dir, val_slash.replace("/", os.sep)))
-                            container[key] = local_p
+                            bname = os.path.basename(val_slash.rstrip("/"))
+                            if not os.path.exists(local_p) and bname in existing_local_by_name:
+                                container[key] = existing_local_by_name[bname]
+                            else:
+                                container[key] = local_p
                     new_act_bytes = yaml.dump(act_data, default_flow_style=False, sort_keys=False, allow_unicode=True).encode("utf-8")
                     if not os.path.isfile(local_target) or _sha256_file(local_target) != _sha256_bytes(new_act_bytes):
                         with open(local_target, "wb") as f:

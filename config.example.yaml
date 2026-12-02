@@ -24,6 +24,15 @@ elevenlabs:
   api_key: ""
   max_chars: 200
 
+audio:
+  sfx: 1.0
+  playlist: 0.5
+  virtual_device_enabled: false
+  virtual_device_name: "OpenStreamBot Audio"
+  global_device_override: ""  # "" = per-action, "__VIRTUAL__" = virtual bot device, or specific device name
+  parallel_ducking_enabled: true
+  parallel_ducking_reduction_percent: 50  # Absenkung in % (z.B. 50 = -50%, 80 = -80%)
+
 raw_chat:
   font_size: 14
 

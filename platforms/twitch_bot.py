@@ -117,10 +117,13 @@ class TwitchBot(commands.Bot):
         self.badge_map = {}
         # Cache für Kanal-Logos & Namen (room_id -> {"name": str, "logo": str})
         self.room_info_cache = {}
+        self._room_info_fail_ts = {}
         self._dedup_bits_ts = {}
 
-        # First Words Cache (Session based)
+        # First Words Cache (Session based, persisted with 6h TTL so mid-stream restarts don't re-trigger late)
+        self._seen_users_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".twitch_seen_users.json")
         self.seen_users = set()
+        self._load_seen_users()
 
         # EventSub (Twitch's modern replacement for deprecated PubSub)
         try:
@@ -132,8 +135,50 @@ class TwitchBot(commands.Bot):
         # PubSub (Legacy Fallback)
         self.pubsub = pubsub.PubSubPool(self)
 
+    def _load_seen_users(self, ttl_seconds: int = 6 * 3600):
+        """Loads recently seen users if updated within ttl_seconds (prevents duplicate late First Messages on bot restart)."""
+        try:
+            if not os.path.exists(self._seen_users_file):
+                return
+            with open(self._seen_users_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            if str(data.get("channel", "")).lower() != str(self.channel_name or "").lower():
+                return
+            updated_at = float(data.get("updated_at", 0) or 0)
+            now = datetime.datetime.now().timestamp()
+            if (now - updated_at) <= ttl_seconds:
+                users = data.get("users", [])
+                if isinstance(users, list):
+                    self.seen_users = set(str(u) for u in users if u)
+                    if self.seen_users:
+                        print(f"[Twitch] {len(self.seen_users)} bekannte Chatter aus laufender Session geladen.")
+        except Exception:
+            pass
+
+    def _save_seen_users(self):
+        try:
+            payload = {
+                "channel": self.channel_name,
+                "updated_at": datetime.datetime.now().timestamp(),
+                "users": list(self.seen_users),
+            }
+            tmp = self._seen_users_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, self._seen_users_file)
+        except Exception:
+            pass
+
+    def reset_seen_users(self):
+        """Clears seen_users (e.g. when a new Twitch stream goes live)."""
+        self.seen_users.clear()
+        self._save_seen_users()
+        print("[Twitch] First-Message Session-Cache zurückgesetzt.")
+
     async def _resolve_room_info(self, room_id: str) -> dict:
-        """Resolves a Twitch broadcaster/room ID to its display name and profile_image_url (cached)."""
+        """Resolves a Twitch broadcaster/room ID to its display name and profile_image_url (cached, non-blocking timeout)."""
         if not room_id:
             return {"name": self.channel_name, "logo": ""}
         rid = str(room_id)
@@ -141,13 +186,20 @@ class TwitchBot(commands.Bot):
             return self.room_info_cache[rid]
 
         info = {"name": self.channel_name if rid == str(self.channel_id) else rid, "logo": ""}
+        now = datetime.datetime.now().timestamp()
+        # Avoid repeatedly stalling chat if Twitch API failed recently for this room_id
+        if now - self._room_info_fail_ts.get(rid, 0) < 60.0:
+            return info
+
         try:
+            import aiohttp
             headers = {
                 "Client-Id": self._http.client_id,
                 "Authorization": f"Bearer {self._http.token.replace('oauth:', '')}"
             }
             url = f"https://api.twitch.tv/helix/users?id={rid}"
-            async with self._http.session.get(url, headers=headers) as resp:
+            timeout = aiohttp.ClientTimeout(total=2.0)
+            async with self._http.session.get(url, headers=headers, timeout=timeout) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     users = data.get("data", [])
@@ -158,7 +210,10 @@ class TwitchBot(commands.Bot):
                             "logo": u.get("profile_image_url") or ""
                         }
                         self.room_info_cache[rid] = info
+                        return info
+            self._room_info_fail_ts[rid] = now
         except Exception as e:
+            self._room_info_fail_ts[rid] = now
             print(f"[Twitch] Error resolving room info for {rid}: {e}")
         return info
 
@@ -188,6 +243,7 @@ class TwitchBot(commands.Bot):
     async def event_eventsub_notification_stream_start(self, payload: eventsub.NotificationEvent):
         """Wird aufgerufen wenn der Twitch Stream online geht (stream.online)."""
         try:
+            self.reset_seen_users()
             event = payload.data
             bc_name = event.broadcaster.name if hasattr(event, 'broadcaster') and event.broadcaster else self.channel_name
             s_type = getattr(event, 'type', 'live') or 'live'
@@ -829,6 +885,33 @@ class TwitchBot(commands.Bot):
             elif room_id:
                 source_room_id = str(room_id)
 
+        # --- FIRST WORDS DETECTION (synchronous BEFORE any await to avoid race conditions & API/WS delays) ---
+        user_id_tag = str(message.tags.get('user-id')).strip() if (message.tags and message.tags.get('user-id')) else ""
+        author_login = (message.author.name.lower() if (message.author and message.author.name) else author_name.lower())
+        user_key = f"id:{user_id_tag}" if user_id_tag else f"name:{author_login}"
+        is_first_ever = bool(message.tags and str(message.tags.get('first-msg', '0')) == '1')
+
+        is_first_message = False
+        if not message.echo:
+            # Backward-compatible check against both new key and plain lowercase name
+            if user_key not in self.seen_users and author_name.lower() not in self.seen_users:
+                is_first_message = True
+                self.seen_users.add(user_key)
+                self._save_seen_users()
+                print(f"[Twitch] First word from: {author_name} (first_ever={is_first_ever}, shared={is_shared})")
+                # Fire immediately without waiting on room_info HTTP lookup or WS client sends
+                asyncio.create_task(self.event_server.broadcast("SystemEvent", {
+                    "type": "twitch_first_message",
+                    "user": author_name,
+                    "message": message.content,
+                    "is_mod": is_mod,
+                    "is_vip": is_vip,
+                    "is_subscriber": is_subscriber,
+                    "is_broadcaster": is_broadcaster,
+                    "is_shared": is_shared,
+                    "is_first_ever": is_first_ever,
+                }))
+
         room_info = await self._resolve_room_info(source_room_id)
         source_channel_name = room_info.get("name") or self.channel_name
         source_channel_logo = room_info.get("logo") or ""
@@ -855,7 +938,8 @@ class TwitchBot(commands.Bot):
             "timestamp": str(datetime.datetime.now()),
             "emotes": emotes,
             "badges": msg_badges,
-            "is_first_message": author_name.lower() not in self.seen_users,
+            "is_first_message": is_first_message,
+            "is_first_ever": is_first_ever,
             "emote_only": emote_only,
             "is_shared": is_shared,
             "has_shared_chat_session": has_shared_chat_session,
@@ -885,24 +969,6 @@ class TwitchBot(commands.Bot):
                         })
             except Exception as e:
                 print(f"[Twitch Bits Tag Error] {e}")
-
-        # --- FIRST WORDS TRIGGER ---
-        # Ignore own messages (Echo) or specific users if needed? No, generic.
-        # Check if user seen in this session
-        if author_name.lower() not in self.seen_users:
-            self.seen_users.add(author_name.lower())
-            print(f"[Twitch] First word from: {author_name}")
-            
-            # Emit Event for ActionEngine
-            await self.event_server.broadcast("SystemEvent", {
-                "type": "twitch_first_message",
-                "user": author_name,
-                "message": message.content,
-                "is_mod": is_mod,
-                "is_vip": is_vip,
-                "is_subscriber": is_subscriber,
-                "is_broadcaster": is_broadcaster
-            })
 
         # 4. Ignoriere Commands vom Bot selbst (Echo)
         if message.echo:

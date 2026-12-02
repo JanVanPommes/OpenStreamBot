@@ -111,7 +111,7 @@ CONFIG_FILE = "config.yaml"
 # Nutze nun den internen Webserver statt Datei-Pfad
 DASHBOARD_URL = "http://localhost:8000/interface/dashboard.html"
 RAW_CHAT_URL = "http://localhost:8000/interface/raw_chat.html"
-VERSION = "0.6.7"
+VERSION = "0.6.8"
 
 def bind_universal_scroll(scrollable_frame):
     """Recursively binds mouse wheel scroll events to a CTkScrollableFrame,
@@ -626,6 +626,11 @@ StartupNotify=true
 
             "vol_sfx": ctk.StringVar(value="1.0"),
             "vol_playlist": ctk.StringVar(value="0.5"),
+            "audio_virtual_enabled": ctk.BooleanVar(value=False),
+            "audio_virtual_name": ctk.StringVar(value="OpenStreamBot Audio"),
+            "audio_global_override": ctk.StringVar(value="(Pro Action / Kein Override)"),
+            "audio_parallel_ducking": ctk.BooleanVar(value=True),
+            "audio_parallel_ducking_reduction": ctk.IntVar(value=50),
 
             "raw_chat_font_size": ctk.IntVar(value=14),
 
@@ -659,11 +664,81 @@ StartupNotify=true
         self._add_field_row(card_obs, "OBS Port:", self.cfg_vars["obs_port"], "4455")
         self._add_field_row(card_obs, "Passwort:", self.cfg_vars["obs_password"], "OBS WebSocket Passwort", show="*")
 
-        # Card 5: Audio
-        self._build_settings_card(self.settings_scroll, "🔊 Audio & Lautstärke", [
-            ("SFX Lautstärke (0.0-1.0):", self.cfg_vars["vol_sfx"], "1.0"),
-            ("Playlist Lautstärke (0.0-1.0):", self.cfg_vars["vol_playlist"], "0.5"),
-        ])
+        # Card 5: Audio, Virtuelles Bot-Gerät & OBS-Routing
+        card_audio = self._create_card_frame(self.settings_scroll, "🔊 Audio, Virtuelles Bot-Gerät & OBS-Routing")
+        self._add_field_row(card_audio, "SFX Lautstärke (0.0-1.0):", self.cfg_vars["vol_sfx"], "1.0")
+        self._add_field_row(card_audio, "Playlist Lautstärke (0.0-1.0):", self.cfg_vars["vol_playlist"], "0.5")
+
+        ctk.CTkLabel(
+            card_audio,
+            text="Erstellt unter Linux (PipeWire/PulseAudio) ein eigenes virtuelles Audiogerät (z. B. 'OpenStreamBot Audio'), "
+                 "das du in OBS direkt als Audio-Ausgabeaufnahme einbinden kannst. (Windows: z. B. VB-Cable auswählen)",
+            text_color="gray70",
+            justify="left",
+            wraplength=760,
+            font=ctk.CTkFont(size=12)
+        ).pack(anchor="w", padx=15, pady=(8, 4))
+
+        ctk.CTkSwitch(
+            card_audio,
+            text="Eigenes virtuelles Bot-Audiogerät aktivieren (Linux)",
+            variable=self.cfg_vars["audio_virtual_enabled"]
+        ).pack(anchor="w", padx=15, pady=(4, 6))
+
+        self._add_field_row(card_audio, "Virtueller Gerätename:", self.cfg_vars["audio_virtual_name"], "OpenStreamBot Audio")
+
+        row_vbtn = ctk.CTkFrame(card_audio, fg_color="transparent")
+        row_vbtn.pack(fill="x", padx=15, pady=(2, 6))
+        ctk.CTkButton(
+            row_vbtn,
+            text="🎛️ Virtuelles Gerät jetzt erstellen / prüfen",
+            fg_color="#0EA5E9",
+            hover_color="#0284C7",
+            command=self._create_virtual_audio_device_ui
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            row_vbtn,
+            text="🔄 Geräteliste aktualisieren",
+            fg_color="#6B7280",
+            hover_color="#4B5563",
+            command=self._refresh_audio_override_devices
+        ).pack(side="left", padx=(0, 10))
+        self.lbl_virtual_audio_status = ctk.CTkLabel(row_vbtn, text="", text_color="gray70", font=ctk.CTkFont(size=12))
+        self.lbl_virtual_audio_status.pack(side="left")
+
+        row_gov = ctk.CTkFrame(card_audio, fg_color="transparent")
+        row_gov.pack(fill="x", padx=15, pady=4)
+        ctk.CTkLabel(row_gov, text="Globales Ausgabegerät:", width=160, anchor="w").pack(side="left")
+        self.combo_global_audio = ctk.CTkComboBox(
+            row_gov,
+            variable=self.cfg_vars["audio_global_override"],
+            values=["(Pro Action / Kein Override)", "🎛️ Virtuelles Bot-Gerät nutzen", "Default"],
+            width=360
+        )
+        self.combo_global_audio.pack(side="left", fill="x", expand=True)
+
+        ctk.CTkSwitch(
+            card_audio,
+            text="Auto-Ducking für Sound & Playlist in der Parallel-Queue bei parallelen Sounds",
+            variable=self.cfg_vars["audio_parallel_ducking"]
+        ).pack(anchor="w", padx=15, pady=(8, 4))
+
+        row_duck = ctk.CTkFrame(card_audio, fg_color="transparent")
+        row_duck.pack(fill="x", padx=15, pady=(2, 12))
+        ctk.CTkLabel(row_duck, text="Ducking-Absenkung:", width=160, anchor="w").pack(side="left")
+        self.ducking_slider = ctk.CTkSlider(
+            row_duck,
+            from_=10,
+            to=95,
+            number_of_steps=17,
+            command=self._on_ducking_reduction_changed
+        )
+        self.ducking_slider.set(50)
+        self.ducking_slider.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.lbl_ducking_val = ctk.CTkLabel(row_duck, text="-50 % (Rest: 50 %)", width=135, anchor="e", font=ctk.CTkFont(weight="bold"))
+        self.lbl_ducking_val.pack(side="left")
+
+        self._refresh_audio_override_devices()
 
         # Card 5.5: Roh-Chat Ausgabe (ohne Kopf-/Fußzeile)
         card_raw_chat = self._create_card_frame(self.settings_scroll, "💬 Roh-Chat Ausgabe (ohne Kopf-/Fußzeile)")
@@ -741,10 +816,82 @@ StartupNotify=true
         if hasattr(self, "lbl_raw_chat_font_val"):
             self.lbl_raw_chat_font_val.configure(text=f"{size} px")
 
+    def _on_ducking_reduction_changed(self, value):
+        pct = max(0, min(95, int(round(float(value)))))
+        self.cfg_vars["audio_parallel_ducking_reduction"].set(pct)
+        if hasattr(self, "lbl_ducking_val"):
+            self.lbl_ducking_val.configure(text=f"-{pct} % (Rest: {100 - pct} %)")
+
     def _on_update_channel_segment_changed(self, value):
         val_map = {"Beide": "both", "Stable": "stable", "Unstable": "unstable"}
         channel = val_map.get(value, "both")
         self.cfg_vars["update_channel"].set(channel)
+
+    def _refresh_audio_override_devices(self):
+        """Refreshes the global audio device override dropdown and virtual sink status."""
+        values = ["(Pro Action / Kein Override)", "🎛️ Virtuelles Bot-Gerät nutzen", "Default"]
+        try:
+            import pygame
+            import pygame._sdl2.audio as sdl_audio
+            if not pygame.get_init():
+                pygame.init()
+            for dev in sdl_audio.get_audio_device_names(False):
+                if dev and dev not in values:
+                    values.append(dev)
+        except Exception:
+            pass
+        if hasattr(self, "combo_global_audio"):
+            self.combo_global_audio.configure(values=values)
+        if hasattr(self, "lbl_virtual_audio_status"):
+            try:
+                from core.audio_router import is_linux_virtual_audio_supported, virtual_sink_exists, get_virtual_sink_description
+                if not is_linux_virtual_audio_supported():
+                    self.lbl_virtual_audio_status.configure(text="ℹ️ Windows/Kein pactl (nutze z. B. VB-Cable)", text_color="gray70")
+                elif virtual_sink_exists():
+                    desc = get_virtual_sink_description() or self.cfg_vars["audio_virtual_name"].get()
+                    self.lbl_virtual_audio_status.configure(text=f"✅ Aktiv: {desc}", text_color="#10B981")
+                else:
+                    self.lbl_virtual_audio_status.configure(text="⚪ Noch nicht erstellt", text_color="gray70")
+            except Exception:
+                pass
+
+    def _create_virtual_audio_device_ui(self):
+        """Creates/verifies the Linux PipeWire/PulseAudio virtual sink from the Launcher UI."""
+        try:
+            from core.audio_router import ensure_virtual_sink, VIRTUAL_SINK_NAME, VIRTUAL_SINK_DESCRIPTION
+            name = (self.cfg_vars["audio_virtual_name"].get() or VIRTUAL_SINK_DESCRIPTION).strip()
+            ok, msg = ensure_virtual_sink(VIRTUAL_SINK_NAME, name)
+            self._refresh_audio_override_devices()
+            if ok:
+                self.cfg_vars["audio_virtual_enabled"].set(True)
+                self.cfg_vars["audio_virtual_name"].set(msg)
+                if self.cfg_vars["audio_global_override"].get() == "(Pro Action / Kein Override)":
+                    self.cfg_vars["audio_global_override"].set("🎛️ Virtuelles Bot-Gerät nutzen")
+                messagebox.showinfo(
+                    "Virtuelles Audiogerät bereit",
+                    f"Das virtuelle Audiogerät '{msg}' ist jetzt aktiv!\n\n"
+                    f"In OBS kannst du nun eine 'Audio-Ausgabeaufnahme' hinzufügen und '{msg}' auswählen.\n"
+                    f"Vergiss nicht, unten auf '💾 Speichern' zu klicken!"
+                )
+            else:
+                messagebox.showwarning("Virtuelles Audiogerät", msg)
+        except Exception as e:
+            messagebox.showerror("Fehler", f"Fehler beim Erstellen des virtuellen Geräts:\n{e}")
+
+    def _notify_bot_audio_reload(self):
+        """Notifies running bot via WebSocket to reload audio config live."""
+        def _send():
+            try:
+                import asyncio as _aio
+                import websockets as _ws
+                async def _do():
+                    uri = f"ws://{self.cfg_vars['server_host'].get().strip() or 'localhost'}:{self.cfg_vars['server_port'].get().strip() or '8080'}"
+                    async with _ws.connect(uri, open_timeout=1.5) as ws:
+                        await ws.send(json.dumps({"event": "reload_audio_config"}))
+                _aio.run(_do())
+            except Exception:
+                pass
+        threading.Thread(target=_send, daemon=True).start()
 
     def _create_card_frame(self, parent, title):
         card = ctk.CTkFrame(parent, fg_color=("gray85", "#333333"), border_width=1, border_color=("gray75", "#444444"), corner_radius=10)
@@ -1820,9 +1967,29 @@ StartupNotify=true
         self.cfg_vars["obs_port"].set(str(obs.get("port", 4455)))
         self.cfg_vars["obs_password"].set(str(obs.get("password", "")))
 
-        vol = cfg.get("audio", {})
+        vol = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
         self.cfg_vars["vol_sfx"].set(str(vol.get("sfx", 1.0)))
         self.cfg_vars["vol_playlist"].set(str(vol.get("playlist", 0.5)))
+        self.cfg_vars["audio_virtual_enabled"].set(bool(vol.get("virtual_device_enabled", False)))
+        self.cfg_vars["audio_virtual_name"].set(str(vol.get("virtual_device_name") or "OpenStreamBot Audio"))
+        self.cfg_vars["audio_parallel_ducking"].set(bool(vol.get("parallel_ducking_enabled", True)))
+        try:
+            duck_pct = max(0, min(95, int(round(float(vol.get("parallel_ducking_reduction_percent", 50))))))
+        except Exception:
+            duck_pct = 50
+        self.cfg_vars["audio_parallel_ducking_reduction"].set(duck_pct)
+        if hasattr(self, "ducking_slider"):
+            self.ducking_slider.set(max(10, min(95, duck_pct)))
+        if hasattr(self, "lbl_ducking_val"):
+            self.lbl_ducking_val.configure(text=f"-{duck_pct} % (Rest: {100 - duck_pct} %)")
+        gov = str(vol.get("global_device_override") or "").strip()
+        if not gov:
+            self.cfg_vars["audio_global_override"].set("(Pro Action / Kein Override)")
+        elif gov == "__VIRTUAL__":
+            self.cfg_vars["audio_global_override"].set("🎛️ Virtuelles Bot-Gerät nutzen")
+        else:
+            self.cfg_vars["audio_global_override"].set(gov)
+        self._refresh_audio_override_devices()
 
         raw_chat = cfg.get("raw_chat", {}) if isinstance(cfg.get("raw_chat"), dict) else {}
         try:
@@ -1885,6 +2052,29 @@ StartupNotify=true
         except: cfg["audio"]["sfx"] = 1.0
         try: cfg["audio"]["playlist"] = float(self.cfg_vars["vol_playlist"].get().strip() or 0.5)
         except: cfg["audio"]["playlist"] = 0.5
+        cfg["audio"]["virtual_device_enabled"] = bool(self.cfg_vars["audio_virtual_enabled"].get())
+        cfg["audio"]["virtual_device_name"] = (self.cfg_vars["audio_virtual_name"].get() or "OpenStreamBot Audio").strip()
+        cfg["audio"]["parallel_ducking_enabled"] = bool(self.cfg_vars["audio_parallel_ducking"].get())
+        try:
+            cfg["audio"]["parallel_ducking_reduction_percent"] = max(0, min(95, int(self.cfg_vars["audio_parallel_ducking_reduction"].get())))
+        except Exception:
+            cfg["audio"]["parallel_ducking_reduction_percent"] = 50
+        gov_ui = (self.cfg_vars["audio_global_override"].get() or "").strip()
+        if gov_ui == "(Pro Action / Kein Override)":
+            cfg["audio"]["global_device_override"] = ""
+        elif gov_ui == "🎛️ Virtuelles Bot-Gerät nutzen":
+            cfg["audio"]["global_device_override"] = "__VIRTUAL__"
+        else:
+            cfg["audio"]["global_device_override"] = gov_ui
+
+        if cfg["audio"]["virtual_device_enabled"]:
+            try:
+                from core.audio_router import ensure_virtual_sink, VIRTUAL_SINK_NAME
+                ok, desc = ensure_virtual_sink(VIRTUAL_SINK_NAME, cfg["audio"]["virtual_device_name"])
+                if ok:
+                    cfg["audio"]["virtual_device_name"] = desc
+            except Exception:
+                pass
 
         if "raw_chat" not in cfg or not isinstance(cfg["raw_chat"], dict): cfg["raw_chat"] = {}
         try: cfg["raw_chat"]["font_size"] = max(10, min(60, int(self.cfg_vars["raw_chat_font_size"].get())))
@@ -1896,6 +2086,8 @@ StartupNotify=true
         try:
             with open(CONFIG_FILE, "w") as f:
                 yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
+            self._notify_bot_audio_reload()
+            self._refresh_audio_override_devices()
             if hasattr(self, "sync_manager") and self.sync_manager:
                 self.sync_manager.schedule_auto_push()
             messagebox.showinfo("Erfolg", "Konfiguration erfolgreich gespeichert!")

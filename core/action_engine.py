@@ -3,6 +3,8 @@ import os
 import json
 import asyncio
 import logging
+import threading
+import pygame
 import pygame.mixer as sa # alias to keep code similar or just rename
 import time
 import random
@@ -26,9 +28,15 @@ logger = logging.getLogger("ActionEngine")
 from core.variable_manager import VariableManager
 from core.csharp_runner import CSharpRunner
 from core.sync_manager import SyncManager
+from core.audio_router import (
+    VIRTUAL_SINK_NAME,
+    VIRTUAL_SINK_DESCRIPTION,
+    ensure_virtual_sink,
+    match_sdl_audio_device,
+)
 
 class ActionEngine:
-    def __init__(self, config_file="actions.yaml", event_server=None, obs_controller=None, twitch_bot=None, youtube_bot=None, elevenlabs_tts=None):
+    def __init__(self, config_file="actions.yaml", event_server=None, obs_controller=None, twitch_bot=None, youtube_bot=None, elevenlabs_tts=None, audio_config=None):
         self.config_file = config_file
         self.event_server = event_server
         self.obs = obs_controller
@@ -41,14 +49,28 @@ class ActionEngine:
         self.playlist_task = None
         self.current_audio_device = None # Tracks current mixer device
         self.current_playlist_sound = None # Tracks currently playing Sound object
+        self.playlist_channel = None # Reserved Channel(0) for playlist playback
+        self.playlist_is_parallel = False
         self.current_sfx_sound = None
+        self._audio_lock = threading.Lock()
+        self._active_sounds = [] # [{"id", "channel", "sound", "base_vol", "is_parallel"}]
+        self._sound_seq = 0
         
         self.cooldowns = {} # Map action_name -> last_run_ts
 
         # Volume Control (0.0 - 1.0)
         self.vol_sfx = 1.0
         self.vol_playlist = 1.0
-        self.pre_duck_volume = None # For Auto-Ducking
+        self.pre_duck_volume = None # Legacy compatibility
+        self.shorts_ducked = False # True while a YouTube Short is ducking the playlist to 5%
+
+        # Global / Virtual Audio Settings (loaded from config.yaml)
+        self.virtual_device_enabled = False
+        self.virtual_device_name = VIRTUAL_SINK_DESCRIPTION
+        self.global_audio_device = "" # Empty = per-action device; "__VIRTUAL__" or device name = global override
+        self.parallel_ducking_enabled = True
+        self.parallel_ducking_reduction = 50 # Reduction in percent (e.g. 50 = -50%, 80 = -80%)
+        self._load_audio_settings(audio_config)
 
         # Cloud/NAS Sync, Global Variables & Cross-Platform C# Runner
         self.sync_manager = SyncManager(base_dir=BASE_DIR, on_reload_needed=self._on_cloud_sync_pulled)
@@ -70,14 +92,67 @@ class ActionEngine:
 
         self.load_actions()
 
-    def _on_cloud_sync_pulled(self):
-        """Callback invoked when SyncManager pulls newer actions/variables from Cloud/NAS."""
+    def _load_audio_settings(self, audio_config=None):
+        """Loads global audio / virtual device settings from config.yaml (or passed dict)."""
+        cfg = audio_config
+        if cfg is None:
+            cfg_path = os.path.join(BASE_DIR, "config.yaml")
+            if not os.path.exists(cfg_path):
+                cfg_path = "config.yaml"
+            try:
+                if os.path.exists(cfg_path):
+                    with open(cfg_path, "r", encoding="utf-8") as f:
+                        full = yaml.safe_load(f) or {}
+                    if isinstance(full, dict) and isinstance(full.get("audio"), dict):
+                        cfg = full["audio"]
+            except Exception as e:
+                print(f"[Audio] Fehler beim Lesen der Audio-Einstellungen: {e}")
+        if not isinstance(cfg, dict):
+            cfg = {}
+
         try:
-            self.variable_manager.load()
-            self.load_actions()
-            print("[ActionEngine] Cloud Sync Pull applied & actions/variables reloaded.")
-        except Exception as e:
-            print(f"[ActionEngine] Error reloading after Cloud Sync Pull: {e}")
+            if "sfx" in cfg:
+                self.vol_sfx = max(0.0, min(1.0, float(cfg["sfx"])))
+        except (ValueError, TypeError):
+            pass
+        try:
+            if "playlist" in cfg:
+                self.vol_playlist = max(0.0, min(1.0, float(cfg["playlist"])))
+        except (ValueError, TypeError):
+            pass
+
+        self.virtual_device_enabled = bool(cfg.get("virtual_device_enabled", False))
+        self.virtual_device_name = str(cfg.get("virtual_device_name") or VIRTUAL_SINK_DESCRIPTION).strip() or VIRTUAL_SINK_DESCRIPTION
+        self.global_audio_device = str(cfg.get("global_device_override") or "").strip()
+        self.parallel_ducking_enabled = bool(cfg.get("parallel_ducking_enabled", True))
+        try:
+            red = int(round(float(cfg.get("parallel_ducking_reduction_percent", 50))))
+            self.parallel_ducking_reduction = max(0, min(95, red))
+        except (ValueError, TypeError):
+            self.parallel_ducking_reduction = 50
+
+        if self.virtual_device_enabled:
+            ok, desc_or_err = ensure_virtual_sink(VIRTUAL_SINK_NAME, self.virtual_device_name)
+            if ok:
+                self.virtual_device_name = desc_or_err
+            else:
+                print(f"[Audio] Virtuelles Gerät nicht verfügbar: {desc_or_err}")
+
+    def _on_cloud_sync_pulled(self):
+        """Callback invoked from SyncManager's background thread when newer actions/variables are pulled."""
+        def _do_reload():
+            try:
+                self.variable_manager.load()
+                self.load_actions()
+                print("[ActionEngine] Cloud Sync Pull applied & actions/variables reloaded.")
+            except Exception as e:
+                print(f"[ActionEngine] Error reloading after Cloud Sync Pull: {e}")
+
+        loop = getattr(self, "_loop", None)
+        if loop and loop.is_running():
+            loop.call_soon_threadsafe(_do_reload)
+        else:
+            _do_reload()
 
     def _load_persisted_queue_status(self):
         """Loads historical queue status from disk so last_action persists across restarts."""
@@ -99,6 +174,10 @@ class ActionEngine:
                 print(f"[ActionEngine] Error reading initial queue status: {e}")
 
     def load_actions(self):
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         self.stop_timers()
         
         # Initialize from example if missing
@@ -123,9 +202,12 @@ class ActionEngine:
         self.timer_tasks = {} # Use dict for management {name: task}
         self.start_timers()
         
-        # Trigger Twitch Sync if bot is ready
+        # Trigger Twitch Sync if bot is ready and an event loop is running
         if self.twitch and hasattr(self.twitch, 'is_ready') and self.twitch.is_ready:
-            asyncio.create_task(self.twitch.sync_cooldowns(self.actions))
+            try:
+                asyncio.get_running_loop().create_task(self.twitch.sync_cooldowns(self.actions))
+            except RuntimeError:
+                pass
 
     def stop_timers(self):
         if isinstance(self.timer_tasks, list): # Legacy support during migration (init is list)
@@ -320,19 +402,22 @@ class ActionEngine:
             elif event == "get_queue_status" or data.get("action") == "get_queue_status":
                 if self.event_server:
                     await self.event_server.broadcast("QueueStatus", self.get_all_queues_status())
+            elif event == "reload_audio_config":
+                print("[ActionEngine] Audio config reload requested via WS.")
+                with self._audio_lock:
+                    self._load_audio_settings()
+                    self._recalculate_ducking_locked()
                 
         except Exception as e:
             print(f"[ActionEngine] WS Message Error: {e}")
 
     async def restore_ducking(self):
-        if self.pre_duck_volume is not None:
-            print(f"[AutoDuck] Restoring playlist volume to {self.pre_duck_volume*100:.0f}%")
-            self.vol_playlist = self.pre_duck_volume
-            self.pre_duck_volume = None
-            
-            if self.current_playlist_sound:
-                try: self.current_playlist_sound.set_volume(self.vol_playlist)
-                except: pass
+        with self._audio_lock:
+            if self.shorts_ducked or self.pre_duck_volume is not None:
+                print(f"[AutoDuck] Restoring playlist volume to {self.vol_playlist*100:.0f}%")
+                self.shorts_ducked = False
+                self.pre_duck_volume = None
+                self._recalculate_ducking_locked()
 
     def check_trigger(self, trigger_config, event_type, data):
         # MAPPING: EventServer events -> Action triggers
@@ -525,6 +610,11 @@ class ActionEngine:
                 
         # 4. First Words
         elif mapped_type in ["twitch_first_message", "youtube_first_message"]:
+             if mapped_type == "twitch_first_message":
+                 ignore_shared = trigger_config.get('ignore_shared_chat', False)
+                 if ignore_shared and data.get('is_shared', False):
+                     return False, {}
+
              # Optional: Filter by user?
              target_user = trigger_config.get('user', '').lower()
              if target_user and target_user != data.get('user', '').lower():
@@ -532,7 +622,9 @@ class ActionEngine:
                  
              return True, {
                  "user": data.get('user', ''),
-                 "message": data.get('message', '')
+                 "message": data.get('message', ''),
+                 "is_first_ever": str(bool(data.get('is_first_ever', False))),
+                 "is_shared": str(bool(data.get('is_shared', False)))
              }
 
         # 5. Twitch Watch Streak (exact match, 0 = all)
@@ -865,6 +957,9 @@ class ActionEngine:
         # Safe copy of context for variable replacement
         ctx = context_data.copy() if context_data else {}
         ctx.pop("_break_action", None)
+        q_name = action.get('queue', 'Default') or 'Default'
+        ctx["_queue_name"] = q_name
+        ctx["_is_parallel"] = q_name.lower() in ["parallel", "async", "none"]
         
         for idx, sa_config in enumerate(sub_actions):
             if ctx.get("_break_action"):
@@ -1049,13 +1144,17 @@ class ActionEngine:
             file_path = self.replace_vars(config.get('file', ''), ctx)
             device = config.get('device', None)
             base_vol = float(config.get('volume', 100)) / 100.0 # 0-100 logic
+            is_parallel = bool(ctx.get('_is_parallel', False))
             
             final_vol = self.vol_sfx * base_vol
             
             if os.path.exists(file_path):
-                 duration = await asyncio.to_thread(self.play_sound_sync, file_path, device, final_vol)
+                 duration = await asyncio.to_thread(self.play_sound_sync, file_path, device, final_vol, is_parallel)
                  if duration and duration > 0:
+                     self._schedule_ducking_restore(duration)
                      await asyncio.sleep(duration + 0.1) # Queue blocking
+                     with self._audio_lock:
+                         self._recalculate_ducking_locked()
             else:
                 print(f"[ActionError] Sound file not found: {file_path}")
 
@@ -1066,6 +1165,7 @@ class ActionEngine:
                 model_id = config.get('model_id') or None
                 device = config.get('device', None)
                 base_vol = float(config.get('volume', 100)) / 100.0
+                is_parallel = bool(ctx.get('_is_parallel', False))
                 
                 final_vol = self.vol_sfx * base_vol
                 
@@ -1074,40 +1174,64 @@ class ActionEngine:
                 
                 if path and os.path.exists(path):
                      # Getting duration and playing
-                     duration = await asyncio.to_thread(self.play_sound_sync, path, device, final_vol)
+                     duration = await asyncio.to_thread(self.play_sound_sync, path, device, final_vol, is_parallel)
                      
                      # Async cleanup task
                      async def cleanup():
-                          await asyncio.sleep(2.0) # Wait a bit extra before delete
+                          await asyncio.sleep(max(2.0, (duration or 0) + 1.0)) # Wait until playback finished
                           try:
-                              os.remove(path)
-                              print(f"[ActionEngine] Deleted TTS temp file: {path}")
+                              if os.path.exists(path):
+                                  os.remove(path)
+                                  print(f"[ActionEngine] Deleted TTS temp file: {path}")
                           except Exception as e:
                               print(f"[ActionEngine] Failed to delete TTS file: {e}")
                      asyncio.create_task(cleanup())
                      
                      if duration and duration > 0:
+                         self._schedule_ducking_restore(duration)
                          await asyncio.sleep(duration + 0.1) # Queue blocking
+                         with self._audio_lock:
+                             self._recalculate_ducking_locked()
                 else:
                      print("[ActionError] Failed to generate TTS audio.")
             else:
                 print("[ActionError] Elevenlabs TTS not configured/enabled.")
 
         elif sa_type == "stop_sounds":
-            if sa.get_init():
-                sa.stop() # Stops all playback on all channels
-                print("[Action] Stopped all sounds.")
+            with self._audio_lock:
+                if sa.get_init():
+                    # Stop SFX/TTS channels without killing an actively running playlist
+                    for entry in list(self._active_sounds):
+                        try:
+                            if entry.get("channel"):
+                                entry["channel"].stop()
+                        except Exception:
+                            pass
+                    self._active_sounds.clear()
+                    # Also stop any remaining non-reserved channels (1..N-1)
+                    try:
+                        num_ch = sa.get_num_channels()
+                        start_idx = 1 if (self.playlist_task is not None and self.playlist_channel is not None) else 0
+                        for idx in range(start_idx, num_ch):
+                            sa.Channel(idx).stop()
+                    except Exception:
+                        if self.playlist_task is None:
+                            sa.stop()
+                    self._recalculate_ducking_locked()
+                    print("[Action] Stopped all SFX/TTS sounds.")
             if self.event_server:
                 asyncio.create_task(self.event_server.broadcast("YouTubeStop", {}))
                 
         elif sa_type == "playlist":
             folder = self.replace_vars(config.get('folder', ''), ctx)
             device = config.get('device', None)
+            is_parallel = bool(ctx.get('_is_parallel', False))
+            self.playlist_is_parallel = is_parallel
             
             # Update volume if provided in config
             if 'volume' in config:
                 try:
-                    self.vol_playlist = float(config['volume']) / 100.0
+                    self.vol_playlist = max(0.0, min(1.0, float(config['volume']) / 100.0))
                     print(f"[Playlist] Initial volume set to {self.vol_playlist:.2f}")
                 except: pass
             
@@ -1122,9 +1246,22 @@ class ActionEngine:
                 self.playlist_task = None
                 print("[Action] Playlist stopped.")
                 
-                # Stop current playback with fadeout
-                if sa.get_init():
-                    sa.fadeout(1500)
+                # Fadeout ONLY the dedicated playlist channel (do not kill SFX/TTS)
+                with self._audio_lock:
+                    if sa.get_init():
+                        if self.playlist_channel is not None:
+                            try:
+                                self.playlist_channel.fadeout(1500)
+                            except Exception:
+                                pass
+                        elif self.current_playlist_sound is not None:
+                            try:
+                                self.current_playlist_sound.fadeout(1500)
+                            except Exception:
+                                pass
+                    self.current_playlist_sound = None
+                    self.shorts_ducked = False
+                    self.pre_duck_volume = None
 
         # --- YOUTUBE SHORTS ---
         elif sa_type == "youtube_random_short":
@@ -1134,14 +1271,13 @@ class ActionEngine:
                  if vid_id:
                      print(f"[Action] Playing Short: {vid_id}")
                      
-                     # Auto-Duck Playlist
-                     if self.vol_playlist > 0.05:
+                     # Auto-Duck Playlist to 5% without overwriting self.vol_playlist
+                     with self._audio_lock:
+                         self.shorts_ducked = True
                          self.pre_duck_volume = self.vol_playlist
-                         print(f"[AutoDuck] Ducking playlist to 5% (was {self.pre_duck_volume*100:.0f}%)")
-                         self.vol_playlist = 0.05
-                         if self.current_playlist_sound:
-                             try: self.current_playlist_sound.set_volume(self.vol_playlist)
-                             except: pass
+                         eff_target = min(0.05, self.vol_playlist)
+                         print(f"[AutoDuck] Ducking playlist to {eff_target*100:.0f}% (was {self.vol_playlist*100:.0f}%)")
+                         self._recalculate_ducking_locked()
 
                      # Broadcast to Overlay
                      print(f"[Debug] Broadcasting YouTubePlay event for {vid_id}")
@@ -1420,21 +1556,146 @@ class ActionEngine:
                 self.vol_sfx = calc_new_vol(self.vol_sfx, mode, val)
                 print(f"[Volume] SFX changed {old:.2f} -> {self.vol_sfx:.2f}")
             elif target == 'playlist':
-                old = self.vol_playlist
-                self.vol_playlist = calc_new_vol(self.vol_playlist, mode, val)
-                print(f"[Volume] Playlist changed {old:.2f} -> {self.vol_playlist:.2f}")
-                
-                # Apply immediately if playing
-                if self.current_playlist_sound:
-                    try:
-                        self.current_playlist_sound.set_volume(self.vol_playlist)
-                        print(f"[Volume] Applied to current track.")
-                    except:
-                        pass
+                with self._audio_lock:
+                    old = self.vol_playlist
+                    self.vol_playlist = calc_new_vol(self.vol_playlist, mode, val)
+                    print(f"[Volume] Playlist changed {old:.2f} -> {self.vol_playlist:.2f}")
+                    self._recalculate_ducking_locked()
 
+    def _schedule_ducking_restore(self, duration: float):
+        """Schedules a ducking recalculation shortly after a sound finishes."""
+        async def _restore():
+            await asyncio.sleep(max(0.05, float(duration)) + 0.15)
+            with self._audio_lock:
+                self._recalculate_ducking_locked()
+        try:
+            asyncio.create_task(_restore())
+        except RuntimeError:
+            pass
+
+    def _recalculate_ducking_locked(self):
+        """
+        Recalculates effective volumes for the playlist and active parallel SFX/TTS channels.
+        Must be called while holding self._audio_lock.
+        - Playlist (in Parallel queue): ducked by 50% while any SFX/TTS is playing (or 5% during YT Shorts).
+        - Parallel SFX/TTS: already-playing parallel sounds are ducked by 50% when another sound overlaps.
+        """
+        if not sa.get_init():
+            self._active_sounds.clear()
+            return
+
+        # 1. Prune finished channels
+        alive = []
+        for entry in self._active_sounds:
+            ch = entry.get("channel")
+            try:
+                if ch is not None and ch.get_busy():
+                    alive.append(entry)
+            except Exception:
+                pass
+        self._active_sounds = alive
+
+        duck_factor = max(0.0, min(1.0, (100.0 - float(self.parallel_ducking_reduction)) / 100.0))
+
+        # 2. Playlist effective volume (apply directly on Sound object + keep channel at 1.0 for maximum SDL2 reliability)
+        if self.shorts_ducked:
+            eff_pl = min(0.05, self.vol_playlist)
+        elif self.parallel_ducking_enabled and self.playlist_is_parallel and len(self._active_sounds) > 0:
+            eff_pl = self.vol_playlist * duck_factor
+        else:
+            eff_pl = self.vol_playlist
+        eff_pl = max(0.0, min(1.0, eff_pl))
+
+        if self.current_playlist_sound is not None:
+            try:
+                self.current_playlist_sound.set_volume(eff_pl)
+            except Exception:
+                pass
+        if self.playlist_channel is not None:
+            try:
+                # Keep channel at 1.0 when Sound controls volume, or set channel directly as fallback
+                self.playlist_channel.set_volume(1.0 if self.current_playlist_sound is not None else eff_pl)
+            except Exception:
+                pass
+
+        # 3. Parallel SFX/TTS ducking when another sound overlaps
+        if len(self._active_sounds) >= 2 and self.parallel_ducking_enabled:
+            max_id = max(e["id"] for e in self._active_sounds)
+            for entry in self._active_sounds:
+                try:
+                    base = entry["base_vol"]
+                    eff = max(0.0, min(1.0, base * duck_factor)) if (entry.get("is_parallel") and entry["id"] < max_id) else max(0.0, min(1.0, base))
+                    if entry.get("sound") is not None:
+                        entry["sound"].set_volume(eff)
+                        entry["channel"].set_volume(1.0)
+                    else:
+                        entry["channel"].set_volume(eff)
+                except Exception:
+                    pass
+        else:
+            for entry in self._active_sounds:
+                try:
+                    eff = max(0.0, min(1.0, entry["base_vol"]))
+                    if entry.get("sound") is not None:
+                        entry["sound"].set_volume(eff)
+                        entry["channel"].set_volume(1.0)
+                    else:
+                        entry["channel"].set_volume(eff)
+                except Exception:
+                    pass
+
+    def _init_mixer_channels_locked(self):
+        """Configures mixer channels with Channel(0) exclusively reserved for playlist playback."""
+        try:
+            sa.set_num_channels(16)
+            sa.set_reserved(1)
+            self.playlist_channel = sa.Channel(0)
+        except Exception as e:
+            print(f"[Audio] Warnung beim Reservieren des Playlist-Kanals: {e}")
+            self.playlist_channel = None
+
+    def _resolve_target_audio_device_locked(self, device_name):
+        """Resolves global override, virtual device, Cloud Sync mapping, and SDL2 device name matching."""
+        target = device_name
+
+        # 1. Global override takes priority if configured
+        if self.global_audio_device:
+            if self.global_audio_device == "__VIRTUAL__":
+                if self.virtual_device_enabled:
+                    ok, desc_or_err = ensure_virtual_sink(VIRTUAL_SINK_NAME, self.virtual_device_name)
+                    if ok:
+                        self.virtual_device_name = desc_or_err
+                        target = self.virtual_device_name
+                    else:
+                        print(f"[Audio] Virtuelles Gerät Fallback auf Default: {desc_or_err}")
+                        target = "Default"
+                else:
+                    target = self.virtual_device_name
+            else:
+                target = self.global_audio_device
+        else:
+            # 2. Cross-OS Cloud Sync device mapping
+            if hasattr(self, 'sync_manager') and self.sync_manager and target:
+                target = self.sync_manager.map_audio_device(target)
+
+        if not target or target == "Default":
+            return "Default"
+
+        # 3. Match against SDL2 device list so minor naming differences don't fail
+        try:
+            if not pygame.get_init():
+                pygame.init()
+            available = sdl_audio.get_audio_device_names(False)
+            if available:
+                target = match_sdl_audio_device(target, available)
+        except Exception:
+            pass
+
+        return target
 
     async def run_playlist(self, folder, device=None):
-        print(f"[Playlist] Starting playlist from {folder} on {device or 'Default'}")
+        print(f"[Playlist] Starting playlist from {folder} on {device or 'Default'} (Parallel={self.playlist_is_parallel})")
+        consecutive_errors = 0
         try:
             while True:
                 if not os.path.exists(folder):
@@ -1452,10 +1713,18 @@ class ActionEngine:
                 full_path = os.path.join(folder, choice)
                 
                 # Play & Get Duration
-                # For playlist, we assume 100% base volume, scaled by global playlist volume
                 duration = await asyncio.to_thread(self.play_sound_get_duration, full_path, device, self.vol_playlist)
                 
-                # Wait
+                if not duration or duration <= 0:
+                    consecutive_errors += 1
+                    print(f"[Playlist] Track '{choice}' konnte nicht abgespielt werden ({consecutive_errors}/5).")
+                    if consecutive_errors >= 5:
+                        print("[Playlist] Zu viele Fehler hintereinander – Playlist wird gestoppt.")
+                        break
+                    await asyncio.sleep(2.0)
+                    continue
+
+                consecutive_errors = 0
                 await asyncio.sleep(duration)
                 
         except asyncio.CancelledError:
@@ -1464,49 +1733,78 @@ class ActionEngine:
             print(f"[Playlist] Error: {e}")
 
     def play_sound_get_duration(self, path, device=None, volume=1.0):
-        try:
-            self._ensure_audio_device(device)
-            snd = sa.Sound(path)
-            snd.set_volume(volume)
-            snd.play()
-            
-            # Store reference for volume control
-            self.current_playlist_sound = snd
-            
-            return snd.get_length()
-        except:
-            return 0
+        with self._audio_lock:
+            try:
+                self._ensure_audio_device_locked(device, is_playlist=True)
+                snd = sa.Sound(path)
+                snd.set_volume(1.0)
+                if self.playlist_channel is None and sa.get_init():
+                    self._init_mixer_channels_locked()
+                if self.playlist_channel is not None:
+                    self.playlist_channel.play(snd)
+                else:
+                    snd.play()
+                
+                # Store reference for volume control & apply current ducking state
+                self.current_playlist_sound = snd
+                self._recalculate_ducking_locked()
+                
+                return snd.get_length()
+            except Exception as e:
+                print(f"[Playlist] Fehler beim Abspielen von {os.path.basename(path)}: {e}")
+                return 0
 
-    def _ensure_audio_device(self, device_name):
-        """Initializes mixer with specific device if changed (with cross-OS Cloud Sync device mapping)."""
-        if hasattr(self, 'sync_manager') and self.sync_manager and device_name:
-            device_name = self.sync_manager.map_audio_device(device_name)
+    def _ensure_audio_device(self, device_name, is_playlist=False):
+        with self._audio_lock:
+            self._ensure_audio_device_locked(device_name, is_playlist=is_playlist)
 
-        if device_name is None:
+    def _ensure_audio_device_locked(self, device_name, is_playlist=False):
+        """Initializes mixer with specific device if changed without killing an active playlist."""
+        resolved = self._resolve_target_audio_device_locked(device_name)
+
+        if resolved == "Default" and device_name is None and not self.global_audio_device:
             if not sa.get_init():
                 try:
                     sa.init()
                     self.current_audio_device = 'Default'
+                    self._init_mixer_channels_locked()
                 except Exception as e:
                     print(f"[Audio] Failed to init default device: {e}")
             return # Keep current
-        
+
+        # Check if playlist is currently playing on the active mixer
+        playlist_playing = False
+        if sa.get_init() and self.playlist_channel is not None:
+            try:
+                playlist_playing = bool(self.playlist_channel.get_busy())
+            except Exception:
+                playlist_playing = False
+
         # If device changed or mixer not init
-        if not sa.get_init() or self.current_audio_device != device_name:
+        if not sa.get_init() or self.current_audio_device != resolved:
             if sa.get_init():
+                # Never tear down the mixer while a playlist is actively playing!
+                if playlist_playing and not is_playlist:
+                    print(
+                        f"[Audio] Playlist läuft auf '{self.current_audio_device}' – "
+                        f"spiele Sound ebenfalls dort ab statt auf '{resolved}', um die Playlist nicht zu beenden."
+                    )
+                    return
                 sa.quit()
-                print(f"[Audio] Switching device to: {device_name}")
+                self.playlist_channel = None
+                self._active_sounds.clear()
+                print(f"[Audio] Switching device to: {resolved}")
             
             try:
-                # 'Default' is a special keyword if user selects it we pass None?
-                # Actually SDL2 uses specific names. If user passes 'Default', we might handle it.
-                dev = device_name if device_name != 'Default' else None
+                dev = resolved if resolved != 'Default' else None
                 sa.init(devicename=dev)
-                self.current_audio_device = device_name
+                self.current_audio_device = resolved
+                self._init_mixer_channels_locked()
             except Exception as e:
-                print(f"[Audio] Failed to init device {device_name}: {e}. Fallback to default.")
+                print(f"[Audio] Failed to init device {resolved}: {e}. Fallback to default.")
                 sa.init()
                 self.current_audio_device = 'Default'
+                self._init_mixer_channels_locked()
 
     def replace_vars(self, text, ctx):
         if not isinstance(text, str): return text
@@ -1516,24 +1814,40 @@ class ActionEngine:
             text = text.replace(f"%{k}%", str(v))
         return text
 
-    def play_sound_sync(self, path, device=None, volume=1.0):
-        try:
-            print(f"[Debug] play_sound_sync: {os.path.basename(path)} @ {volume:.2f}")
-            self._ensure_audio_device(device)
-            
-            # Use Sound object for SFX (allows overlapping sounds)
-            sound = sa.Sound(path)
-            sound.set_volume(volume)
-            sound.play()
-            self.current_sfx_sound = sound
-            
-            # We don't block here anymore because Sound.play is fire-and-forget
-            # This allows multiple sounds to play at once!
-            return sound.get_length()
-            
-        except Exception as e:
-            print(f"[Sound Error] Failed to play {os.path.basename(path)}: {e}")
-            # Hint for the user
-            if "mpg123" in str(e) or "unrecognized" in str(e):
-                 print("[Hint] The file might be corrupted or renamed incorrectly (e.g. mp3 extension on a wav file). Try converting it.")
-            return 0.0
+    def play_sound_sync(self, path, device=None, volume=1.0, is_parallel=False):
+        with self._audio_lock:
+            try:
+                print(f"[Debug] play_sound_sync: {os.path.basename(path)} @ {volume:.2f} (Parallel={is_parallel})")
+                self._ensure_audio_device_locked(device, is_playlist=False)
+                
+                # Use Sound object on a non-reserved channel (Channel 0 is reserved for playlist)
+                sound = sa.Sound(path)
+                sound.set_volume(1.0)
+                ch = sa.find_channel(False)
+                if ch is None:
+                    ch = sa.find_channel(True)
+                if ch is not None:
+                    ch.set_volume(max(0.0, min(1.0, volume)))
+                    ch.play(sound)
+                    self._sound_seq += 1
+                    self._active_sounds.append({
+                        "id": self._sound_seq,
+                        "channel": ch,
+                        "sound": sound,
+                        "base_vol": max(0.0, min(1.0, volume)),
+                        "is_parallel": bool(is_parallel),
+                    })
+                    self._recalculate_ducking_locked()
+                else:
+                    sound.set_volume(max(0.0, min(1.0, volume)))
+                    sound.play()
+                self.current_sfx_sound = sound
+                
+                return sound.get_length()
+                
+            except Exception as e:
+                print(f"[Sound Error] Failed to play {os.path.basename(path)}: {e}")
+                if "mpg123" in str(e) or "unrecognized" in str(e):
+                     print("[Hint] The file might be corrupted or renamed incorrectly (e.g. mp3 extension on a wav file). Try converting it.")
+                return 0.0
+

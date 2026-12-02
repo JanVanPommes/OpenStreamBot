@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.6.8] - 2026-12-02 (Unstable)
+### Added
+- **Dedicated Virtual Bot Audio Device & Global Audio Output Override (`core/audio_router.py`, `launcher.py`, `core/action_engine.py`)**:
+  - Added native Linux PipeWire/PulseAudio virtual sink management (`pactl load-module module-null-sink`) so OpenStreamBot can create and reuse its own persistent virtual audio device (default: `OpenStreamBot Audio`) for reliable, isolated OBS Audio Output Capture without hardware/sink switching glitches.
+  - Added a redesigned **🔊 Audio, Virtuelles Bot-Gerät & OBS-Routing** settings card in the Launcher with 1-click virtual device creation/check, customizable device name, device list refresh, and a **Global Output Device Override** dropdown (`(Pro Action / Kein Override)`, `Virtuelles Bot-Gerät nutzen`, or any local/virtual device such as VB-Cable on Windows).
+  - Saving audio settings in the Launcher now live-reloads the running bot's audio configuration via WebSocket (`reload_audio_config`) without requiring a restart.
+- **Configurable Parallel-Queue Auto-Ducking (`core/action_engine.py`, `launcher.py`)**:
+  - Added automatic volume ducking for running **Playlists** and **Sounds/TTS** in the `Parallel` queue whenever another sound or TTS plays concurrently, with automatic volume restoration once overlapping sounds finish.
+  - Added a configurable **Ducking-Absenkung** slider (**-10 % to -95 %** in 5% steps, persisted as `audio.parallel_ducking_reduction_percent` in `config.yaml`) and enable/disable toggle in the Launcher Audio settings.
+
+### Fixed
+- **Playlist Interrupted by Other Actions (`core/action_engine.py`)**:
+  - Fixed a bug where triggering a `play_sound` or `elevenlabs_tts` action configured with a different audio device called `pygame.mixer.quit()`, immediately terminating the currently playing playlist track.
+  - Added thread-safe mixer locking (`threading.Lock`), a dedicated reserved playlist channel (`Channel(0)`), isolated `stop_playlist` fadeout and `stop_sounds` SFX-only stopping, and consecutive-error protection in `run_playlist`.
+- **YouTube Shorts Auto-Ducking Reliability (`core/action_engine.py`)**:
+  - Switched playlist and parallel sound ducking to apply effective volume directly on active `Sound` objects (`set_volume`) alongside dedicated channel management, ensuring YouTube Shorts immediately duck the playlist to 5% and cleanly restore the original volume without mutating `vol_playlist`.
+- **Delayed / Missed Twitch First Messages (`platforms/twitch_bot.py`, `core/event_server.py`, `core/action_engine.py`)**:
+  - Moved `twitch_first_message` detection synchronously **before** any `await` in `TwitchBot.event_message` so First Messages fire immediately without waiting on Twitch Helix room-info lookups or WebSocket client sends.
+  - Added a 2-second HTTP timeout + 60-second negative cache to `_resolve_room_info` and a 2-second per-client send timeout with automatic dead-client pruning in `EventServer.broadcast`.
+  - Fixed bot echo messages (`message.echo`) triggering First Message events, switched user tracking to stable Twitch `user-id` with 6-hour session persistence (`.twitch_seen_users.json`) to prevent late duplicate triggers after mid-stream restarts, added automatic reset on `twitch_stream_start`, and exposed `is_shared` + `is_first_ever` (`first-msg=1`) with optional `ignore_shared_chat` trigger filtering.
+- **Cloud Sync Self-Pull Overwriting Playlist Folders & Thread-Safe Reload (`core/sync_manager.py`, `core/action_engine.py`)**:
+  - Fixed an issue where a failed or slow Phase-2 Cloud Sync media upload caused the same machine's Auto-Pull to pull its own incomplete revision back and overwrite local playlist folders with non-existent `assets/media/...` paths.
+  - Persisted `last_synced_revision` immediately on Phase-1 manifest checkpoint, skipped Auto-Pull for revisions created by the same `instance_name`, preserved existing valid local paths during `pull_sync` if the target `assets/media/...` path does not exist locally, and dispatched `_on_cloud_sync_pulled` thread-safely onto the asyncio event loop.
+
 ## [0.6.7] - 2026-11-30 (Unstable)
 ### Added
 - **Standalone Raw Chat Output (`interface/raw_chat.html`)**:

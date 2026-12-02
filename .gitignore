@@ -58,4 +58,6 @@ sync_settings.json
 elevenlabs_voices.json
 assets/reward_icons/
 assets/media/
+.twitch_seen_users.json
+
 

@@ -169,7 +169,7 @@ async def main():
         elevenlabs_tts = ElevenLabsTTS(api_key, max_chars)
 
     # Action Engine initialization
-    action_engine = ActionEngine("actions.yaml", ws_server, obs_ctrl, elevenlabs_tts=elevenlabs_tts)
+    action_engine = ActionEngine("actions.yaml", ws_server, obs_ctrl, elevenlabs_tts=elevenlabs_tts, audio_config=cfg.get('audio'))
     
     # Connect Engine to OBS
     obs_ctrl.action_engine = action_engine
