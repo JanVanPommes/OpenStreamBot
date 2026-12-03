@@ -22,7 +22,7 @@ class EventServer:
         print(f"[WS] Neuer Client verbunden. Total: {len(self.clients)}")
 
     async def unregister(self, websocket):
-        self.clients.remove(websocket)
+        self.clients.discard(websocket)
         print("[WS] Client getrennt.")
 
     async def broadcast(self, event_type, data):

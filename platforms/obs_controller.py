@@ -45,7 +45,8 @@ class OBSController:
         self.client = None
 
     def _run_event_client(self):
-        """Internal method to run EventClient in a thread"""
+        """Internal method to run EventClient in a thread with disconnect detection for auto-reconnect."""
+        import time
         print(f"[OBS Event] Thread started, connecting to {self.host}:{self.port}...")
 
         class OBSEventHandler:
@@ -73,16 +74,25 @@ class OBSController:
                     print(f"[OBS Event Callback Error] {e}")
 
         try:
-            with obs.EventClient(host=self.host, port=self.port, password=self.password) as event_client:
+            with obs.EventClient(host=self.host, port=self.port, password=self.password, timeout=5) as event_client:
                 print(f"[OBS Event] Connected to Event Stream.")
                 event_client.callback = OBSEventHandler(self)
 
                 while self.is_connected:
-                    import time
+                    worker = getattr(event_client, "worker", None)
+                    base_cli = getattr(event_client, "base_client", None)
+                    ws_obj = getattr(base_cli, "ws", None) if base_cli is not None else None
+                    ws_connected = getattr(ws_obj, "connected", True) if ws_obj is not None else False
+                    if (worker is not None and not worker.is_alive()) or not ws_connected:
+                        print("[OBS Event] Verbindung zu OBS verloren (OBS geschlossen/neugestartet). Warte auf Auto-Reconnect...")
+                        break
                     time.sleep(1)
 
         except Exception as e:
             print(f"[OBS Event] Error in event client: {e}")
+        finally:
+            # Mark disconnected so obs_reconnector() automatically reconnects ReqClient + EventClient when OBS returns
+            self.disconnect()
 
     async def set_scene(self, scene_name):
         if not self.is_connected:
@@ -92,6 +102,8 @@ class OBSController:
             print(f"[OBS] Switched to scene: {scene_name}")
         except Exception as e:
             print(f"[OBS] Error setting scene: {e}")
+            if any(tok in str(e).lower() for tok in ("closed", "broken pipe", "connection", "eof", "reset")):
+                self.disconnect()
 
     def _resolve_current_scene_sync(self, scene_name=None) -> str:
         if scene_name and scene_name.strip() and scene_name.strip().lower() not in ("", "(aktuelle szene)", "aktuelle szene", "current"):

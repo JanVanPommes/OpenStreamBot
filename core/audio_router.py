@@ -63,12 +63,66 @@ def virtual_sink_exists(sink_name: str = VIRTUAL_SINK_NAME) -> bool:
         return False
 
 
+PIPEWIRE_CONF_DIR = os.path.join(os.path.expanduser("~"), ".config", "pipewire", "pipewire.conf.d")
+PIPEWIRE_CONF_FILE = os.path.join(PIPEWIRE_CONF_DIR, "99-openstreambot-audio.conf")
+
+
+def _install_pipewire_persistent_sink(sink_name: str, description: str) -> bool:
+    """
+    Writes a PipeWire user drop-in config (~/.config/pipewire/pipewire.conf.d/99-openstreambot-audio.conf)
+    so the virtual audio sink already exists at Linux login BEFORE OBS Studio launches.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    if not (shutil.which("pw-cli") or shutil.which("pipewire")):
+        return False
+    try:
+        os.makedirs(PIPEWIRE_CONF_DIR, exist_ok=True)
+        safe_desc = (description or VIRTUAL_SINK_DESCRIPTION).strip().replace('"', "").replace("'", "")
+        conf_content = (
+            "# Managed by OpenStreamBot - persistent virtual audio sink for OBS Studio\n"
+            "context.objects = [\n"
+            "    { factory = adapter\n"
+            "        args = {\n"
+            "            factory.name     = support.null-audio-sink\n"
+            f'            node.name        = "{sink_name}"\n'
+            f'            node.description = "{safe_desc}"\n'
+            "            media.class      = Audio/Sink\n"
+            "            object.linger    = true\n"
+            "            audio.position   = [ FL FR ]\n"
+            "        }\n"
+            "    }\n"
+            "]\n"
+        )
+        # Only rewrite if changed
+        if os.path.isfile(PIPEWIRE_CONF_FILE):
+            with open(PIPEWIRE_CONF_FILE, "r", encoding="utf-8") as f:
+                if f.read() == conf_content:
+                    return True
+        with open(PIPEWIRE_CONF_FILE, "w", encoding="utf-8") as f:
+            f.write(conf_content)
+        print(f"[AudioRouter] Persistente PipeWire-Konfiguration gespeichert: {PIPEWIRE_CONF_FILE}")
+        return True
+    except Exception as e:
+        print(f"[AudioRouter] Hinweis: Konnte persistente PipeWire-Konfiguration nicht schreiben: {e}")
+        return False
+
+
+def _remove_pipewire_persistent_sink():
+    try:
+        if os.path.isfile(PIPEWIRE_CONF_FILE):
+            os.remove(PIPEWIRE_CONF_FILE)
+    except Exception:
+        pass
+
+
 def ensure_virtual_sink(
     sink_name: str = VIRTUAL_SINK_NAME,
     description: str = VIRTUAL_SINK_DESCRIPTION,
 ):
     """
     Ensures a dedicated PipeWire/PulseAudio virtual sink exists on Linux.
+    Also installs a persistent PipeWire drop-in config so the sink exists at boot BEFORE OBS starts.
     Returns (success: bool, device_description_or_error: str).
     Idempotent: if the sink already exists, it is reused so OBS does not lose its source.
     """
@@ -84,6 +138,9 @@ def ensure_virtual_sink(
     safe_desc = (description or VIRTUAL_SINK_DESCRIPTION).strip().replace('"', "").replace("'", "")
     if not safe_desc:
         safe_desc = VIRTUAL_SINK_DESCRIPTION
+
+    # Persist for future boots so OBS sees the device immediately even if started before OpenStreamBot
+    _install_pipewire_persistent_sink(sink_name, safe_desc)
 
     if virtual_sink_exists(sink_name):
         actual_desc = get_virtual_sink_description(sink_name) or safe_desc
@@ -116,7 +173,8 @@ def ensure_virtual_sink(
 
 
 def remove_virtual_sink(sink_name: str = VIRTUAL_SINK_NAME) -> bool:
-    """Unloads the module-null-sink matching sink_name if present."""
+    """Unloads the module-null-sink matching sink_name and removes persistent PipeWire config."""
+    _remove_pipewire_persistent_sink()
     if not is_linux_virtual_audio_supported():
         return False
     try:

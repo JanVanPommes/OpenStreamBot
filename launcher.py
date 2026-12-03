@@ -111,7 +111,7 @@ CONFIG_FILE = "config.yaml"
 # Nutze nun den internen Webserver statt Datei-Pfad
 DASHBOARD_URL = "http://localhost:8000/interface/dashboard.html"
 RAW_CHAT_URL = "http://localhost:8000/interface/raw_chat.html"
-VERSION = "0.6.8"
+VERSION = "0.6.8.1"
 
 def bind_universal_scroll(scrollable_frame):
     """Recursively binds mouse wheel scroll events to a CTkScrollableFrame,

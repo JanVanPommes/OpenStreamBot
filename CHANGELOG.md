@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.8.1] - 2026-12-03 (Unstable)
+### Fixed
+- **Persistent PipeWire Virtual Audio Device (`core/audio_router.py`)**: Automatically writes `~/.config/pipewire/pipewire.conf.d/99-openstreambot-audio.conf` so the virtual bot audio sink exists at Linux login **before** OBS starts, ensuring OBS immediately detects incoming bot audio regardless of launch order.
+- **Automatic OBS WebSocket Reconnect (`platforms/obs_controller.py`, `main.py`)**: Detects closed/restarted OBS WebSocket connections in `EventClient` and reconnects `ReqClient` + `EventClient` automatically every 3 seconds (non-blocking) so scene-change triggers keep working after restarting OBS.
+- **Aborted Sound/TTS Actions (`core/action_engine.py`)**: Triggering `stop_sounds` now immediately wakes and aborts waiting `play_sound` / `elevenlabs_tts` actions so subsequent sub-actions (such as starting a playlist or timers) no longer fire minutes later.
+- **WebSocket Client Unregister `KeyError` (`core/event_server.py`)**: Switched `self.clients.remove()` to `self.clients.discard()` in `EventServer.unregister` to prevent tracebacks when short-lived clients disconnect during a broadcast.
+
 ## [0.6.8] - 2026-12-02 (Unstable)
 ### Added
 - **Dedicated Virtual Bot Audio Device & Global Audio Output Override (`core/audio_router.py`, `launcher.py`, `core/action_engine.py`)**:

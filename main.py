@@ -279,8 +279,8 @@ async def main():
         while True:
             if 'obs_ctrl' in locals() and obs_ctrl:
                 if not obs_ctrl.is_connected:
-                    obs_ctrl.connect()
-            await asyncio.sleep(5)
+                    await asyncio.to_thread(obs_ctrl.connect)
+            await asyncio.sleep(3)
 
     # Raw Chat Settings (WS Handler + Live Config Watcher)
     async def on_raw_chat_ws_message(raw_data):

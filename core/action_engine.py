@@ -55,6 +55,7 @@ class ActionEngine:
         self._audio_lock = threading.Lock()
         self._active_sounds = [] # [{"id", "channel", "sound", "base_vol", "is_parallel"}]
         self._sound_seq = 0
+        self._stop_sounds_epoch = 0
         
         self.cooldowns = {} # Map action_name -> last_run_ts
 
@@ -1149,10 +1150,17 @@ class ActionEngine:
             final_vol = self.vol_sfx * base_vol
             
             if os.path.exists(file_path):
+                 stop_epoch = self._stop_sounds_epoch
                  duration = await asyncio.to_thread(self.play_sound_sync, file_path, device, final_vol, is_parallel)
                  if duration and duration > 0:
                      self._schedule_ducking_restore(duration)
-                     await asyncio.sleep(duration + 0.1) # Queue blocking
+                     deadline = time.monotonic() + duration + 0.1
+                     while time.monotonic() < deadline:
+                         if self._stop_sounds_epoch != stop_epoch:
+                             ctx["_break_action"] = True
+                             print(f"[ActionEngine] play_sound abgebrochen durch stop_sounds -> Rest der Action wird übersprungen.")
+                             break
+                         await asyncio.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
                      with self._audio_lock:
                          self._recalculate_ducking_locked()
             else:
@@ -1173,6 +1181,7 @@ class ActionEngine:
                 path = await self.elevenlabs.generate_tts(text, voice_id, model_id=model_id)
                 
                 if path and os.path.exists(path):
+                     stop_epoch = self._stop_sounds_epoch
                      # Getting duration and playing
                      duration = await asyncio.to_thread(self.play_sound_sync, path, device, final_vol, is_parallel)
                      
@@ -1189,7 +1198,13 @@ class ActionEngine:
                      
                      if duration and duration > 0:
                          self._schedule_ducking_restore(duration)
-                         await asyncio.sleep(duration + 0.1) # Queue blocking
+                         deadline = time.monotonic() + duration + 0.1
+                         while time.monotonic() < deadline:
+                             if self._stop_sounds_epoch != stop_epoch:
+                                 ctx["_break_action"] = True
+                                 print(f"[ActionEngine] elevenlabs_tts abgebrochen durch stop_sounds -> Rest der Action wird übersprungen.")
+                                 break
+                             await asyncio.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
                          with self._audio_lock:
                              self._recalculate_ducking_locked()
                 else:
@@ -1198,6 +1213,7 @@ class ActionEngine:
                 print("[ActionError] Elevenlabs TTS not configured/enabled.")
 
         elif sa_type == "stop_sounds":
+            self._stop_sounds_epoch += 1
             with self._audio_lock:
                 if sa.get_init():
                     # Stop SFX/TTS channels without killing an actively running playlist
