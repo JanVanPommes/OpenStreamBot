@@ -25,12 +25,26 @@ def build_bot_internal():
     print("\n[Build] Building Bot Internal (main.py)...")
     # We build main.py as a directory ("onedir") so we can easily debug issues 
     # and potential future plugin structures.
+    sep = ";" if os.name == 'nt' else ":"
     
     cmd_parts = [
         f'"{sys.executable}" -m PyInstaller', '--noconfirm', '--onedir', '--clean', '--name "bot_internal"',
-        '--add-data "core:core"',
-        '--add-data "platforms:platforms"',
-        '--add-data "interface:interface"',
+        f'--add-data "core{sep}core"',
+        f'--add-data "platforms{sep}platforms"',
+        f'--add-data "interface{sep}interface"',
+        '--hidden-import "core.sync_manager"',
+        '--hidden-import "core.variable_manager"',
+        '--hidden-import "core.audio_router"',
+        '--hidden-import "core.csharp_runner"',
+        '--hidden-import "core.backup_manager"',
+        '--hidden-import "core.auth"',
+        '--hidden-import "platforms.elevenlabs_tts"',
+        '--hidden-import "platforms.obs_controller"',
+        '--hidden-import "pygame._sdl2.audio"',
+        '--hidden-import "googleapiclient.discovery"',
+        '--hidden-import "googleapiclient.http"',
+        '--hidden-import "google_auth_oauthlib.flow"',
+        '--hidden-import "google_auth_httplib2"',
         '--exclude-module "tkinter"',  # main.py usually no GUI
         'main.py'
     ]
@@ -38,14 +52,32 @@ def build_bot_internal():
 
 def build_launcher():
     print("\n[Build] Building Launcher (launcher.py)...")
+    sep = ";" if os.name == 'nt' else ":"
     
     cmd_parts = [
         f'"{sys.executable}" -m PyInstaller', '--noconfirm', '--onefile', '--clean', '--windowed', '--name "OpenStreamBot"',
-        '--add-data "assets:assets"',
-        '--add-data "interface:interface"',
-        '--add-data "core:core"', # Launcher imports core.profile_manager etc.
+        f'--add-data "assets{sep}assets"',
+        f'--add-data "interface{sep}interface"',
+        f'--add-data "core{sep}core"', # Launcher imports core.profile_manager, core.sync_manager, etc.
+        f'--add-data "platforms{sep}platforms"', # Launcher & Action Editor import elevenlabs_tts & obs_controller
         '--hidden-import "packaging"',
-        '--hidden-import "packaging.version"'
+        '--hidden-import "packaging.version"',
+        '--hidden-import "core.sync_manager"',
+        '--hidden-import "core.variable_manager"',
+        '--hidden-import "core.audio_router"',
+        '--hidden-import "core.csharp_runner"',
+        '--hidden-import "core.backup_manager"',
+        '--hidden-import "core.auth"',
+        '--hidden-import "platforms.elevenlabs_tts"',
+        '--hidden-import "platforms.obs_controller"',
+        '--hidden-import "pygame._sdl2.audio"',
+        '--hidden-import "obsws_python"',
+        '--hidden-import "websockets"',
+        '--hidden-import "requests"',
+        '--hidden-import "googleapiclient.discovery"',
+        '--hidden-import "googleapiclient.http"',
+        '--hidden-import "google_auth_oauthlib.flow"',
+        '--hidden-import "google_auth_httplib2"'
     ]
     
     if os.path.exists("assets/logo.ico"):
@@ -88,14 +120,18 @@ def prepare_dist_folder():
         shutil.copytree("dist/bot_internal", os.path.join(dist_dir, "bot_internal"))
 
     # 3. Copy External Resources (Config templates, etc)
-    files_to_copy = ["config.example.yaml", "actions.yaml"]
+    files_to_copy = ["config.example.yaml", "actions.example.yaml", "actions.yaml"]
     for f in files_to_copy:
         if os.path.exists(f):
             shutil.copy(f, dist_dir)
     
     # 4. Copy Assets and Interface (Needed by bot_internal and browser dashboard/overlays)
     if os.path.exists("assets"):
-         shutil.copytree("assets", os.path.join(dist_dir, "assets"))
+         shutil.copytree(
+             "assets",
+             os.path.join(dist_dir, "assets"),
+             ignore=shutil.ignore_patterns("media", "reward_icons")
+         )
     if os.path.exists("interface"):
          shutil.copytree("interface", os.path.join(dist_dir, "interface"))
 

@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.7] - 2026-12-20 (Stable)
+*First Stable release under the 2-tier release policy — consolidates all features, architectural upgrades, and stability fixes developed across `v0.6.4` – `v0.6.8.1` since `v0.6.3`.*
+
+### ⚠️ Upgrade Notes (from v0.6.3 or earlier)
+- **Twitch OAuth Scopes**: New scopes (`moderator:read:followers`, `bits:read`, `channel:read:subscriptions`) were added for EventSub triggers. To use the new Follower, Bits/Cheer, and Subscription triggers, please re-authenticate Twitch once in the Launcher under **Accounts**.
+
+### Added
+- **Multi-Instance Cloud & Private NAS Auto-Sync (`core/sync_manager.py`)**:
+  - Automatic 100% synchronization across multiple OpenStreamBot instances (e.g., Linux ↔ Windows) via **Google Drive API v3 (OAuth2)**, **Local Sync Folder** (Google Drive Desktop, SMB/NFS NAS mount, Synology Drive, Nextcloud, OneDrive), or **Direct WebDAV NAS**.
+  - **2-Phase Resumable Streaming Sync**: Phase 1 instantly syncs lightweight bot data (`actions.yaml`, `config.yaml`, `variables.json`, `elevenlabs_voices.json`, OAuth tokens, Shorts cache, counters); Phase 2 streams Sound Alerts, C# scripts, and Music Playlist folders in 8 MB resumable chunks with size/mtime deduplication and live progress.
+  - Automatic **Cross-OS Path Rewriting**, a **Cross-OS Audio Device Mapping** dialog, optional PBKDF2/SHA-256 vault encryption, and a 1-click Google Drive API activation assistant.
+- **Global Variables & Conditional Logic Engine (`core/variable_manager.py`, `core/action_engine.py`, `interface/gui_actions.py`)**:
+  - Streamer.bot-style Global & User-scoped variables supporting **Persistent** (`variables.json`) and **Session** (RAM) storage, with automatic two-way compatibility for legacy `counter_*.txt` files.
+  - New Sub-Actions: **🌐 Globale Variable setzen (`global_set`)**, **📥 Globale Variable lesen (`global_get`)**, and **🔀 Bedingung (`logic_if`)** (`==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`, `starts_with`, `ends_with` with `continue`, `trigger_action`, `chat`, or `break` branches).
+  - Live **🌐 Variablen** manager dialog in the Action Editor and `%name%` / `%global.name%` / `%userglobal.name%` template substitution across all sub-actions.
+- **Dedicated Virtual Bot Audio Device, Global Output Override & Parallel Auto-Ducking (`core/audio_router.py`, `core/action_engine.py`, `launcher.py`)**:
+  - Native Linux PipeWire/PulseAudio virtual sink management (`OpenStreamBot Audio`) with persistent PipeWire autostart config (`~/.config/pipewire/pipewire.conf.d/99-openstreambot-audio.conf`) so the virtual device exists before OBS starts.
+  - Redesigned **🔊 Audio, Virtuelles Bot-Gerät & OBS-Routing** Launcher settings card with 1-click sink creation/check, **Global Output Device Override** (supports virtual sink or VB-Cable on Windows), and live reload (`reload_audio_config`) without restarting the bot.
+  - Configurable **Parallel-Queue Auto-Ducking** (-10 % to -95 % slider, `audio.parallel_ducking_reduction_percent`) for running Playlists and overlapping Sounds/TTS.
+- **Action Queue Automation & Live Pause Status (`core/action_engine.py`, `interface/gui_actions.py`, `launcher.py`, `interface/dashboard.html`)**:
+  - New **`queue_control`** sub-action (`start`, `pause`, `stop`, `clear`, `toggle`, `set_delay`) targeting individual queues or All Queues, with optional auto-revert duration timer and inferred countdown detection for multi-step pause actions.
+  - Live paused queue indicators and countdown timers in both the Launcher Control Center (`⚡ Action Queue Status`) and the Web Dashboard header (`⏸ Queue Pausiert`).
+- **Standalone Raw Chat Output & Live Font Size Control (`interface/raw_chat.html`, `interface/app.js`, `launcher.py`, `main.py`)**:
+  - Header- and footer-free Raw Chat page (`http://localhost:8000/interface/raw_chat.html`) with optional `?bg=transparent` and `?fontSize=<px>` parameters for OBS Browser Sources.
+  - Bot-controlled Font Size slider (10–60 px, `raw_chat.font_size`) synced live to all open Raw Chat windows via WebSocket (`RawChatSettings`), plus a quick-open button in the Control Center.
+- **ElevenLabs "My Voices" Manager & V2 / V2.5 / V3 / V4 Models (`platforms/elevenlabs_tts.py`, `launcher.py`, `interface/gui_actions.py`)**:
+  - Fetch personal/cloned/saved ElevenLabs voices, toggle active voices, and assign model versions (**Multilingual v2**, **Flash v2.5**, **Turbo v2.5**, **Eleven v3**, **Eleven v4** with inline `[audio tag]` support).
+  - Replaced manual Voice ID entry in the `elevenlabs_tts` sub-action with an **Active Voices Dropdown** resolving each voice's configured model dynamically.
+- **Twitch EventSub Migration, 4 New Triggers, Shared Chat Logos & Reward Icons (`platforms/twitch_bot.py`, `interface/gui_rewards.py`, `interface/app.js`)**:
+  - Migrated Twitch Channel Point redemptions from deprecated PubSub to **Twitch EventSub WebSocket** (with PubSub fallback).
+  - Added 4 new Twitch EventSub triggers: **`twitch_stream_start`**, **`twitch_stream_end`**, **`twitch_follow`** (`!testfollow`), and **`twitch_bits`** (with configurable `min_bits` threshold, EventSub + IRC fallback, `!testbits`).
+  - Automatic Twitch Helix broadcaster avatar resolution for **Shared Chat Channel Logos** in the Web Dashboard & Raw Chat (purple home ring / teal guest ring).
+  - Live Channel Point **Reward Icons** in the Launcher Rewards tab plus a built-in **3-Size PNG Converter** (`28×28`, `56×56`, `112×112`) in the Create/Edit dialog.
+- **OBS Source Visibility Sub-Action & Auto-Reconnect (`platforms/obs_controller.py`, `core/action_engine.py`, `interface/gui_actions.py`)**:
+  - Added **👁️ OBS Quelle aktivieren/deaktivieren (`obs_set_source_visibility`)** with Show/Hide/Toggle, `(Aktuelle Szene)` auto-detection, nested OBS group support, live scene/source fetch, and optional auto-revert duration timer.
+  - Automatic non-blocking OBS WebSocket reconnect (every 3s) for `ReqClient` and `EventClient` when OBS closes or restarts.
+- **Cross-Platform C# Script Runner (`core/csharp_runner.py`)**:
+  - Full Windows & Linux C# script execution (`.cs`, `.csx`, inline code) via `.NET SDK` (`dotnet build`) or built-in Windows Framework `csc.exe`, with automatic top-level statement wrapping, SHA-256 binary caching (`.csharp_cache/`), and `SetVar:` / `SetGlobalVar:` / `SetUserVar:` capture.
+
+### Fixed
+- **Audio Engine & Playback Reliability**: Fixed playlists being killed by actions using a different audio device (thread-safe mixer lock & reserved playlist `Channel(0)`), fixed YouTube Shorts auto-ducking & volume restoration, fixed `stop_sounds` immediately aborting waiting sounds/TTS so subsequent sub-actions don't fire late, and fixed audio mixer initialization & SFX garbage collection.
+- **Queue Stability & Multi-Action Triggers**: Fixed `random_action_group` sequential execution, fixed queue worker crashes (`task_done() called too many times`), prevented pause race conditions & `queue_control` deadlocks, connected `QueueManagerDialog` via WebSocket, and allowed multiple actions to fire on the same trigger.
+- **Twitch First Messages & EventServer Stability**: Moved `twitch_first_message` detection synchronously before awaits, added 6-hour persistent `user-id` tracking (`.twitch_seen_users.json`), echo filtering, automatic reset on stream start, optional `ignore_shared_chat` filtering, 2s HTTP/WebSocket timeouts, dead-client pruning, and `KeyError`-safe unregister.
+- **Cloud Sync & Backups**: Prevented Cloud Sync self-pull from overwriting local playlist folders, dispatched Cloud Sync reloads thread-safely onto the asyncio loop, and preserved all auth tokens, caches, variables, and ElevenLabs voice configs in profiles & `.osbbackup` archives.
+- **Web Server, Overlay & Build Packaging**: Upgraded `SimpleWebServer` to `ThreadingTCPServer`, replaced full-page reloads in `yt_overlay.html` with seamless WebSocket reconnection, updated `build.py` to bundle all v0.7 modules/hidden imports for Windows releases, and updated `parse_version_info` to compare 4-part hotfix versions cleanly.
+
+---
+
 ## [0.6.8.1] - 2026-12-03 (Unstable)
 ### Fixed
 - **Persistent PipeWire Virtual Audio Device (`core/audio_router.py`)**: Automatically writes `~/.config/pipewire/pipewire.conf.d/99-openstreambot-audio.conf` so the virtual bot audio sink exists at Linux login **before** OBS starts, ensuring OBS immediately detects incoming bot audio regardless of launch order.

@@ -208,7 +208,7 @@ class BackupManager:
             path_mappings[folder_abs] = zip_dir.replace("\\", "/")
 
         manifest = {
-            "version": "0.6.5",
+            "version": "0.7",
             "created_at": datetime.now().isoformat(),
             "profile_name": profile_name,
             "path_mappings": {},

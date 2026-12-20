@@ -13,3 +13,4 @@ obsws-python
 pygame
 pyinstaller
 aiohttp
+requests

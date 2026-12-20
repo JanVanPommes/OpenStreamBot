@@ -56,10 +56,10 @@ def parse_version_info(v_str):
     
     is_stable = (len(parts) == 2)
     
-    while len(int_parts) < 3:
+    while len(int_parts) < 4:
         int_parts.append(0)
         
-    return tuple(int_parts[:3]), is_stable, cleaned
+    return tuple(int_parts[:4]), is_stable, cleaned
 
 def is_pid_alive(pid):
     """Checks if a process with given PID is alive across platforms."""
@@ -111,7 +111,7 @@ CONFIG_FILE = "config.yaml"
 # Nutze nun den internen Webserver statt Datei-Pfad
 DASHBOARD_URL = "http://localhost:8000/interface/dashboard.html"
 RAW_CHAT_URL = "http://localhost:8000/interface/raw_chat.html"
-VERSION = "0.6.8.1"
+VERSION = "0.7"
 
 def bind_universal_scroll(scrollable_frame):
     """Recursively binds mouse wheel scroll events to a CTkScrollableFrame,
